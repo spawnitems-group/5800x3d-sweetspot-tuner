@@ -1,0 +1,32 @@
+# Python / build artifacts
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+*.obj
+version_info.txt
+_internal/
+5800X3D_SweetSpot_Tuner.exe
+Portable_Release/
+release/
+
+# Optional third-party packs (downloaded/imported locally, never bundled in Git)
+prime95/
+ycruncher/
+pawnio/
+
+# Runtime state, logs & generated local scripts
+tuner_debug.log
+watchdog.log
+tuner_state.json
+cpu_profile.json
+sweetspot_values.json
+ui_settings.json
+boot_canary.lock
+BIOS_Manuelle_Werte.txt
+apply_sweetspot.ps1
+apply_sweetspot.bat
+_yc_core*.cfg
+_task_import.xml
+sign_config.bat
