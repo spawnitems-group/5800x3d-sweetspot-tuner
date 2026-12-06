@@ -1,22 +1,23 @@
-"""SmartEngine v3 (v1.3.0) – Ryzen 7 5800X3D CPPC-Guided Curve Shaping & Sweet-Spot Optimizer.
+"""SmartEngine v4 (v1.4.0) – Ryzen 7 5800X3D CPPC Curve Shaping, Clock-Stretching Guard & 2-Stage Power Optimizer.
 SpawnItems (MIT License) – Pure Python stdlib, 100% offline-simulatable (zero UI coupling).
 
-v3 State-of-the-Art Architecture:
-  1. Works 100% standalone with built-in C++ x3d_stress.exe (Prime95 & y-cruncher are optional hardening bonuses).
+v4 State-of-the-Art Architecture:
+  1. Works 100% standalone with built-in C++ x3d_stress.exe (variable 4K-64K FFT sweep, C6 Idle-to-Boost WHEA killer,
+     per-core 1-cycle ALU eff_mhz sensor) + optional 1-click Prime95 SSE & y-cruncher.
   2. Hardware-Fused AMD CPPC Silicon Profiler (Phase 2): reads AMD's factory-fused Preferred Core ranking
-     (`GetSystemCpuSetInformation` SchedulingClass — 100% immune to Windows Core 0 interrupt jitter, matches Hydra 1:1!)
-     and verifies every core's live boost throughput, SVI2 Vcore, effective MHz, and temp into Gold / Silver / Bronze.
-  3. CPPC-Guided Anchor & Interpolation Search (Phase 3 – ~2x faster, exact 1-CO-step precision):
-       - Anchor 1 (Best Gold core): jumps directly to -25 -> -30.
-       - Anchor 2 (Weakest Bronze core): starts at gold_edge + 10 (e.g. -20) instead of crawling from -5.
-       - Remaining 6 cores: interpolates directly along AMD's CPPC silicon rank curve!
-       - Continuous CPPC Curve Shaping: when cores hit the -30 hardware floor, distributes safety margin
-         proportionally to each core's exact CPPC silicon rank (e.g. Gold -28, Silver -27..-24, Bronze -23..-22)
-         instead of flat guesswork!
-  4. True Sweet-Spot Knee Power Optimizer (Phase 4): strict performance-loss guard (Balanced <=2.5%, Quiet & cool <=5%)
-     so Eco mode always lands on the efficiency knee (e.g. 75-85 W: -1% perf, -28 W, -16 °C) instead of falling off a cliff.
-  5. Risk-Weighted Multi-Pattern Hardening (Phase 5): all 8 cores get C6 boost-transient + 16T all-core full +
-     cold-boost soak, while Prime95 SSE & y-cruncher focus deepest on Bronze & low-margin cores (cutting runtime ~45%!).
+     (`GetSystemCpuSetInformation` SchedulingClass — immune to Core 0 OS jitter, matches AMD/Hydra 1:1) and grades
+     all 8 cores into Gold / Silver / Bronze while recording CO 0 baseline GOPS, SVI2 Vcore, eff_mhz, and temp.
+  3. Deep-Proven CPPC Anchor Search + Automatic Clock-Stretching Detection (Phase 3):
+       - Anchor 1 (Gold) jumps to -25 -> -30; Anchor 2 (Bronze) starts at gold_edge + 10; rest interpolate via CPPC.
+       - Automatic Clock-Stretching Guard compares each core's pinned eff_mhz & GOPS at edge vs. edge+6: if going
+         more negative silently drops effective clock/throughput, it steps back automatically to the peak-clock edge!
+       - Targeted Prime95 SSE + y-cruncher + C6 Idle-to-Boost edge verification proves weak cores directly at the edge,
+         unlocking tighter verified Continuous CPPC Curve Shaping (Standard: Gold -30 .. Bronze -25 instead of -28..-22!).
+  4. 2-Stage Precision PPT + TDC / EDC Sweet-Spot Optimizer (Phase 4):
+       - Stage 4A finds the coarse PPT knee with generous TDC/EDC headroom (even Max Gaming tests 142/120/105/95 W so
+         thermally-limited chips can boost HIGHER than 142 W!).
+       - Stage 4B brackets ±5 W around the knee + sweeps independent EDC headroom for unchoked 4450 MHz gaming boosts.
+  5. Risk-Weighted Multi-Pattern Hardening & C6 Cold-Boost Soak (Phase 5) with per-core WHEA 18/19 self-healing.
   6. Atomic crash-guard (`cpu_profile.json` with fsync + os.replace) & thermal safety cap (88 °C).
 """
 import datetime
@@ -30,24 +31,29 @@ CO_FLOOR_HARD = -30
 CO_CEIL_HARD = 0
 STOCK_LIMITS = (142, 95, 140)  # PPT (W), TDC (A), EDC (A) for Ryzen 7 5800X3D
 
-# Stability presets (CPPC-guided curve shaping + risk-weighted hardening)
+# Stability presets (deep-proven CPPC curve shaping + clock-stretching guard + C6 WHEA killer)
 PRESET_CFG = {
     "rock_solid": {
         "label": "Safest",
-        "reserve": 4,                # Real-edge reserve (Gold +4, Silver +5, Bronze +6)
+        "reserve": 3,                # Real-edge reserve (Gold +3, Silver +4, Bronze +5)
         "silver_extra_reserve": 1,
         "bronze_extra_reserve": 2,
-        "floor_base_reserve": 3,     # Continuous CPPC shaping when core passes -30 floor: Gold +3 .. Bronze +11
-        "floor_cppc_spread": 8,
+        "floor_base_reserve": 2,     # Deep-proven -30 floor shaping: Gold -28 .. Silver -27..-25 .. Bronze -24..-23
+        "floor_cppc_spread": 5,
         "probe_s": 9,
         "bisect_s": 14,
-        "confirm_s": 20,
-        "confirm_floor_s": 14,
-        "hard_core_s": 15,
-        "p95_hard_s": 22,
-        "yc_hard_s": 18,
-        "hard_all_s": 60,
-        "cold_soak_s": 30,
+        "confirm_s": 18,
+        "confirm_floor_s": 12,
+        "stretch_s": 2.0,
+        "edge_ext_mode": "all",      # Prove EVERY core with Prime95 + y-cruncher + C6 transients right at edge
+        "edge_c6_s": 8,
+        "edge_p95_s": 16,
+        "edge_yc_s": 12,
+        "hard_core_s": 14,
+        "p95_hard_s": 20,
+        "yc_hard_s": 16,
+        "hard_all_s": 55,
+        "cold_soak_s": 28,
         "hard_rounds": 2,
         "external_core_mode": "all",
     },
@@ -56,15 +62,20 @@ PRESET_CFG = {
         "reserve": 2,                # Real-edge reserve (Gold +2, Silver +3, Bronze +4)
         "silver_extra_reserve": 1,
         "bronze_extra_reserve": 2,
-        "floor_base_reserve": 2,     # Continuous CPPC shaping at -30 floor: Gold -28 .. Silver -27..-24 .. Bronze -23..-22
-        "floor_cppc_spread": 6,
+        "floor_base_reserve": 0,     # Deep-proven -30 floor shaping: Gold -30 .. Silver -29..-27 .. Bronze -26..-25!
+        "floor_cppc_spread": 5,
         "probe_s": 7,
-        "bisect_s": 11,
-        "confirm_s": 15,
-        "confirm_floor_s": 10,
+        "bisect_s": 10,
+        "confirm_s": 14,
+        "confirm_floor_s": 9,
+        "stretch_s": 2.0,
+        "edge_ext_mode": "weak",     # Prove 4 weaker cores with Prime95 + y-cruncher + C6 at edge; Gold gets full+C6
+        "edge_c6_s": 6,
+        "edge_p95_s": 12,
+        "edge_yc_s": 10,
         "hard_core_s": 10,
-        "p95_hard_s": 15,
-        "yc_hard_s": 12,
+        "p95_hard_s": 14,
+        "yc_hard_s": 11,
         "hard_all_s": 40,
         "cold_soak_s": 22,
         "hard_rounds": 1,
@@ -75,15 +86,20 @@ PRESET_CFG = {
         "reserve": 1,                # Real-edge reserve (Gold +1, Silver +1, Bronze +2)
         "silver_extra_reserve": 0,
         "bronze_extra_reserve": 1,
-        "floor_base_reserve": 0,     # Continuous CPPC shaping at -30 floor: Gold -30 .. Silver -29..-27 .. Bronze -27..-26
-        "floor_cppc_spread": 4,
-        "probe_s": 6,
-        "bisect_s": 9,
-        "confirm_s": 12,
-        "confirm_floor_s": 8,
+        "floor_base_reserve": 0,     # Deep-proven -30 floor shaping: Gold -30 .. Silver -29..-28 .. Bronze -28..-27!
+        "floor_cppc_spread": 3,
+        "probe_s": 5,
+        "bisect_s": 8,
+        "confirm_s": 10,
+        "confirm_floor_s": 7,
+        "stretch_s": 1.5,
+        "edge_ext_mode": "bronze",   # Prove Bronze cores with Prime95 + y-cruncher + C6 at edge
+        "edge_c6_s": 5,
+        "edge_p95_s": 10,
+        "edge_yc_s": 8,
         "hard_core_s": 8,
         "p95_hard_s": 10,
-        "yc_hard_s": 10,
+        "yc_hard_s": 9,
         "hard_all_s": 25,
         "cold_soak_s": 15,
         "hard_rounds": 1,
@@ -91,25 +107,29 @@ PRESET_CFG = {
     },
 }
 
-# Power goals (PPT W, TDC A, EDC A) — calibrated for true 5800X3D Sweet-Spot knee (never sacrifices >5% speed!)
+# 2-Stage Power goals (PPT W, TDC A, EDC A) — Stage 1 coarse knee with generous TDC/EDC headroom, Stage 2 ±5 W + EDC fine sweep!
 GOAL_CFG = {
     "gamer": {
         "label": "Max Gaming",
         "objective": "perf",
         "max_loss": 0.0,
-        "grid": [(142, 95, 140)],
+        "ppt_bounds": (95, 142),
+        # Test 142..95 W because a cooler 105-120 W often boosts HIGHER than thermally-throttled 142 W on 5800X3D!
+        "grid": [(142, 95, 140), (120, 85, 130), (105, 78, 120), (95, 72, 115)],
     },
     "balanced": {
         "label": "Balanced",
         "objective": "edp",        # speed^2 / watt within 2.5% of max speed
         "max_loss": 0.025,
-        "grid": [(115, 78, 115), (95, 68, 100), (85, 62, 92)],
+        "ppt_bounds": (80, 125),
+        "grid": [(120, 85, 130), (105, 78, 120), (95, 72, 115), (85, 65, 105)],
     },
     "efficiency": {
         "label": "Quiet & cool",
-        "objective": "eff",        # speed / watt within strict 5% knee (e.g. 75-85 W: -1% speed, -28 W, -16 °C!)
+        "objective": "eff",        # speed / watt within strict 5% knee + ±5 W fine tuning
         "max_loss": 0.05,
-        "grid": [(95, 68, 100), (85, 62, 92), (75, 55, 85), (65, 50, 75)],
+        "ppt_bounds": (65, 95),
+        "grid": [(95, 72, 115), (85, 65, 105), (75, 58, 95), (65, 52, 85)],
     },
 }
 
@@ -256,7 +276,7 @@ class SmartEngine:
         vals = [float(s["vcore_v"]) for s in window if s.get("vcore_v", 0) > 0.4]
         return statistics.mean(vals) if vals else 0.0
 
-    def _test_core_step(self, core_id, co_vec, mode, seconds, run_externals=False):
+    def _test_core_step(self, core_id, co_vec, mode, seconds, run_externals=False, p95_s=None, yc_s=None):
         """Runs bit-exact x3d_stress on `core_id` + WHEA 18/19 + thermal cap guard (+ optional external engines)."""
         for attempt in range(2):
             if self._stopped():
@@ -291,7 +311,7 @@ class SmartEngine:
                     t_p95 = time.time()
                     self._set_probe(core_id, co_vec[core_id], f"prime95_c{core_id}")
                     try:
-                        p95 = self.hw.run_prime95(core_id, self.cfg["p95_hard_s"])
+                        p95 = self.hw.run_prime95(core_id, p95_s if p95_s is not None else self.cfg["p95_hard_s"])
                     finally:
                         self._clear_probe()
                     if p95.get("aborted"):
@@ -310,7 +330,7 @@ class SmartEngine:
                     t_yc = time.time()
                     self._set_probe(core_id, co_vec[core_id], f"ycruncher_c{core_id}")
                     try:
-                        yc = self.hw.run_ycruncher(core_id, self.cfg["yc_hard_s"])
+                        yc = self.hw.run_ycruncher(core_id, yc_s if yc_s is not None else self.cfg["yc_hard_s"])
                     finally:
                         self._clear_probe()
                     if yc.get("aborted"):
@@ -451,12 +471,13 @@ class SmartEngine:
                 raise RuntimeError(f"Silicon profiler failed on Core {c} at factory CO 0: {res}")
 
             gops = float(res.get("gops") or 0.0)
+            eff_mhz = float(res.get("eff_mhz") or 0.0)
             vid_v = self._avg_single_core_vcore(samples)
             window = samples[1:] if len(samples) >= 3 else samples
             td_list = [float(s["tdie_c"]) for s in window if s.get("tdie_c", 0) > 15]
             mh_list = [float(s["max_mhz"]) for s in window if 1500 < s.get("max_mhz", 0) <= 4650]
             avg_tmp = statistics.mean(td_list) if td_list else 65.0
-            avg_mhz = max(mh_list) if mh_list else 4400.0
+            avg_mhz = eff_mhz if 1500 < eff_mhz <= 4650 else (max(mh_list) if mh_list else 4400.0)
             raw.append({
                 "id": c, "gops": gops, "vid_mv": vid_v * 1000.0,
                 "mhz": round(avg_mhz, 0), "temp_c": round(avg_tmp, 1),
@@ -588,8 +609,68 @@ class SmartEngine:
 
         return max(floor_c, min(-5, closest["edge"]))
 
-    def _search_single_core(self, c, info, final_co, floor_c, start_co):
-        """Fast smart bracket + exact 1-step bisection around `start_co` (typically 1-3 tests per core!)."""
+    def _guard_clock_stretching(self, c, confirmed, final_co):
+        """Detects silent Zen 3 clock stretching on core `c` by comparing pinned single-core GOPS & eff_mhz
+        at `confirmed` vs. a 6-step safer reference (`confirmed + 6`). If deeper CO silently regresses effective
+        clock (> 45 MHz) or throughput (> 1.5%), automatically steps back +2 until peak effective clock is restored!"""
+        if confirmed > -10:
+            return confirmed
+
+        def measure_co(val):
+            vec = list(final_co)
+            vec[c] = val
+            self._apply_co_vec(vec)
+            r = self.hw.run_stress(mode="bench", core=c, seconds=self.cfg["stretch_s"])
+            if not r.get("ok"):
+                return None, None
+            return float(r.get("gops") or 0.0), float(r.get("eff_mhz") or 0.0)
+
+        cur = confirmed
+        for _step in range(3):
+            if self._stopped():
+                return None
+            ref_co = min(0, cur + 6)
+            if ref_co == cur:
+                break
+            g_edge, m_edge = measure_co(cur)
+            if g_edge is None:
+                cur = min(0, cur + 2)
+                continue
+            g_ref, m_ref = measure_co(ref_co)
+            if g_ref is None or g_ref <= 0.0:
+                break
+
+            gops_drop_pct = (g_ref - g_edge) / g_ref * 100.0
+            mhz_drop = (m_ref - m_edge) if (m_edge > 1000.0 and m_ref > 1000.0) else 0.0
+            if gops_drop_pct > 1.5 or mhz_drop > 45.0:
+                nxt = min(0, cur + 2)
+                self._log(
+                    f"   [STRETCH] Core {c} @ CO {cur:3d}: clock stretching detected "
+                    f"({g_edge:.2f} vs {g_ref:.2f} GOPS [{-gops_drop_pct:+.1f}%], "
+                    f"{m_edge:.0f} vs {m_ref:.0f} MHz) -> backing off to CO {nxt}"
+                )
+                cur = nxt
+            else:
+                clk_str = f"{m_edge:.0f} MHz, " if m_edge > 1000.0 else ""
+                self._log(
+                    f"   Core {c} @ CO {cur:3d}: 0% clock stretching "
+                    f"({clk_str}{g_edge:.2f} vs {g_ref:.2f} GOPS @ CO {ref_co})"
+                )
+                break
+        return cur
+
+    def _should_deep_prove_edge(self, c, info, ranked):
+        mode = self.cfg.get("edge_ext_mode", "weak")
+        if mode == "all":
+            return True
+        if mode == "bronze":
+            return info.get("tier") == "Bronze"
+        # "weak": bottom 4 cores by CPPC weakness (both Bronze + 2 lowest-CPPC Silver)
+        by_weak = sorted(ranked, key=lambda x: (-x.get("weakness", 0.0), x["id"]))
+        return c in {x["id"] for x in by_weak[:4]}
+
+    def _search_single_core(self, c, info, final_co, floor_c, start_co, deep_prove=False):
+        """Fast smart bracket + exact 1-step bisection + deep edge verification + clock-stretching guard."""
         def build_vec(val):
             v = list(final_co)
             v[c] = val
@@ -609,7 +690,7 @@ class SmartEngine:
         # Step 1: Test smart predicted starting offset
         ok, _ = probe(start_co, "smart-start", self.cfg["probe_s"])
         if ok is None:
-            return None
+            return None, False
 
         good = 0
         bad = None
@@ -621,7 +702,7 @@ class SmartEngine:
                 nxt = max(floor_c, cur - 5)
                 ok2, _ = probe(nxt, "extend", self.cfg["probe_s"])
                 if ok2 is None:
-                    return None
+                    return None, False
                 if ok2:
                     good = nxt
                     cur = nxt
@@ -637,7 +718,7 @@ class SmartEngine:
                     break
                 ok2, _ = probe(cur, "bracket-up", self.cfg["probe_s"])
                 if ok2 is None:
-                    return None
+                    return None, False
                 if ok2:
                     good = cur
                     break
@@ -652,39 +733,56 @@ class SmartEngine:
                     break
                 okm, _ = probe(mid, "bisect", self.cfg["bisect_s"])
                 if okm is None:
-                    return None
+                    return None, False
                 if okm:
                     good = mid
                 else:
                     bad = mid
 
-        # Step 3: Full-pattern x3d_stress confirmation on the exact edge (crisper when floor reached since Phase 5 hardens)
+        # Step 3: Deep edge confirmation (all 6 x3d_stress patterns + C6 Idle-to-Boost + Prime95/y-cruncher on risk cores!)
         confirmed = good
+        ext_proven = False
         confirm_dur = self.cfg["confirm_floor_s"] if (bad is None and confirmed == floor_c) else self.cfg["confirm_s"]
-        for _retry in range(4):
+        for _retry in range(5):
             vec = build_vec(confirmed)
             self._apply_co_vec(vec)
             self._emit_core(c, co=confirmed, status="confirm")
             r = self._test_core_step(c, vec, mode="full", seconds=confirm_dur, run_externals=False)
             if r.get("aborted"):
-                return None
+                return None, False
             if r["ok"]:
-                self._log(f"   Core {c} @ CO {confirmed:3d}: CONFIRMED (all 6 x3d_stress patterns clean)")
-                break
+                # C6 Idle-to-Boost WHEA Killer (+ Prime95 SSE & y-cruncher when deep_prove is enabled!)
+                r_c6 = self._test_core_step(
+                    c, vec, mode="transients", seconds=self.cfg["edge_c6_s"],
+                    run_externals=deep_prove,
+                    p95_s=self.cfg["edge_p95_s"], yc_s=self.cfg["edge_yc_s"],
+                )
+                if r_c6.get("aborted"):
+                    return None, False
+                if r_c6["ok"]:
+                    ext_proven = bool(deep_prove and (self.use_prime95 or self.use_ycruncher))
+                    proof_tag = "6 patterns + C6 + Prime95/y-cruncher" if ext_proven else "6 patterns + C6 transients"
+                    self._log(f"   Core {c} @ CO {confirmed:3d}: CONFIRMED ({proof_tag} clean)")
+                    break
+                r = r_c6
             self._log(f"   Core {c} @ CO {confirmed:3d}: edge slipped ({r['reason']}) -> backing off +2")
             confirmed = min(0, confirmed + 2)
             confirm_dur = self.cfg["confirm_s"]
             if confirmed == 0:
                 break
 
-        return confirmed
+        # Step 4: Automatic Clock-Stretching Guard (prevents silent effective-clock regression!)
+        confirmed = self._guard_clock_stretching(c, confirmed, final_co)
+        if confirmed is None:
+            return None, False
+
+        return confirmed, ext_proven
 
     def _compute_safe_co(self, confirmed, floor_c, info):
-        """Computes final per-core CO using Continuous CPPC Curve Shaping:
-        - If core passed all the way to hardware floor (-30), its true wall is hidden below -30 or in rare C6
-          transients, so distribute safety reserve smoothly along AMD's CPPC silicon rank (e.g. -28..-22).
-        - If core hit a real measured failure edge above the floor (e.g. -14), its weakness is already measured
-          directly, so add only the clean preset + tier margin without double-penalizing it!"""
+        """Computes final per-core CO using Deep-Proven Continuous CPPC Curve Shaping:
+        - If core passed all the way to hardware floor (-30) with zero clock stretching, distribute safety reserve
+          tightly along AMD's CPPC silicon rank (e.g. Standard: Gold -30, Silver -29..-27, Bronze -26..-25).
+        - If core hit a real measured wall above -30 (error, WHEA, or clock stretching), add clean preset + tier margin."""
         if confirmed <= floor_c:
             w = float(info.get("weakness", 0.0))
             reserve = self.cfg["floor_base_reserve"] + int(round(w * self.cfg["floor_cppc_spread"]))
@@ -695,12 +793,8 @@ class SmartEngine:
         return min(0, confirmed + reserve), reserve
 
     def _phase_per_core_search(self, ranked):
-        self._log("=== Phase 3/5: CPPC-Guided Anchor & Curve Shaping Search ===")
+        self._log("=== Phase 3/5: Deep-Proven CPPC Curve Shaping & Clock-Stretching Guard ===")
         by_quality = sorted(ranked, key=lambda x: (x["weakness"], -x["gops"]))
-        # Smart order:
-        #   1. Best Gold core (Anchor 1 -> establishes ceiling fast!)
-        #   2. Weakest Bronze core (Anchor 2 -> establishes silicon slope!)
-        #   3. Remaining 6 cores sorted weakest -> strongest using CPPC interpolation!
         if self.weak_first and len(by_quality) >= 2:
             gold_anchor = by_quality[0]
             bronze_anchor = by_quality[-1]
@@ -715,10 +809,11 @@ class SmartEngine:
         final_co = [0] * NUM_CORES
         edges = {}
         solved = []
+        edge_ext_proven = set()
 
         for idx, c in enumerate(order):
             if self._stopped():
-                return None, None
+                return None, None, set()
 
             info = tier_by_id[c]
             floor_c = self.co_floor
@@ -726,22 +821,26 @@ class SmartEngine:
                 floor_c = max(floor_c, int(ceilings[str(c)]))
 
             start_co = self._predict_start_co(info, solved, floor_c)
+            deep_prove = self._should_deep_prove_edge(c, info, ranked)
             role = "Anchor 1 (Gold)" if idx == 0 else ("Anchor 2 (Bronze)" if idx == 1 else "CPPC-Interp")
             cppc_lbl = f"CPPC {info['cppc_rank']}" if info.get("cppc_rank") is not None else f"#{info.get('rank_num', idx + 1)}"
             self._log(
                 f"--- Core {c} [{info['tier']}, {cppc_lbl}, {role}] "
-                f"(predicted start {start_co}, floor {floor_c}) ---"
+                f"(predicted start {start_co}, floor {floor_c}"
+                + (", deep edge proof" if deep_prove else "") + ") ---"
             )
-            self._progress(0.24 + 0.44 * (idx / NUM_CORES), "undervolt", int((NUM_CORES - idx) * 18))
+            self._progress(0.24 + 0.44 * (idx / NUM_CORES), "undervolt", int((NUM_CORES - idx) * 22))
 
-            confirmed = self._search_single_core(c, info, final_co, floor_c, start_co)
+            confirmed, ext_ok = self._search_single_core(c, info, final_co, floor_c, start_co, deep_prove=deep_prove)
             if confirmed is None:
-                return None, None
+                return None, None, set()
 
             safe_val, reserve_used = self._compute_safe_co(confirmed, floor_c, info)
             final_co[c] = safe_val
             edges[str(c)] = confirmed
             solved.append({"id": c, "weakness": info["weakness"], "edge": confirmed})
+            if ext_ok and safe_val >= confirmed:
+                edge_ext_proven.add(c)
 
             self._emit_core(c, co=safe_val, edge=confirmed, status="done")
             self._log(
@@ -751,12 +850,38 @@ class SmartEngine:
 
         self.profile["last_edges"] = edges
         save_profile(self.work_dir, self.profile)
-        return final_co, edges
+        return final_co, edges, edge_ext_proven
 
-    # ------------------------------------------------------------------ Phase 4: Goal Power Optimizer (PPT/TDC/EDC)
+    # ------------------------------------------------------------------ Phase 4: 2-Stage Precision Power Optimizer
+    def _pick_best_power(self, points):
+        max_gops = max(p["gops"] for p in points)
+        min_allowed = max_gops * (1.0 - self.goal_cfg["max_loss"])
+        eligible = [p for p in points if p["gops"] >= min_allowed] or [max(points, key=lambda p: p["gops"])]
+        obj = self.goal_cfg["objective"]
+        if obj == "perf":
+            return max(eligible, key=lambda p: (p["gops"], -p["tdie_c"]))
+        if obj == "edp":
+            return max(eligible, key=lambda p: p["edp"])
+        return max(eligible, key=lambda p: p["eff"])
+
+    def _measure_power_point(self, lim, tag=""):
+        self.hw.set_limits(*lim)
+        samples = []
+        b = self.hw.run_stress(mode="bench", core=-1, seconds=5.0, smt=True, sample_cb=lambda s: samples.append(s))
+        if not b.get("ok"):
+            self._log(f"   Limits {lim[0]}/{lim[1]}/{lim[2]}: test error – skipping.")
+            return None
+        m = self._summarize_bench(b, samples)
+        m["limits"] = lim
+        self._log(
+            f"   {tag}PPT {lim[0]:3d} W / TDC {lim[1]:2d} A / EDC {lim[2]:3d} A -> "
+            f"{m['gops']:.2f} GOPS | {m['pkg_power_w']:.1f} W | {m['tdie_c']:.1f} °C | eff {m['eff']:.3f}"
+        )
+        return m
+
     def _phase_power_optimizer(self, co_vec):
-        self._log("=== Phase 4/5: Goal Power Optimizer (PPT / TDC / EDC) ===")
-        self._progress(0.72, "power", 120)
+        self._log("=== Phase 4/5: 2-Stage Precision Power Optimizer (PPT / TDC / EDC) ===")
+        self._progress(0.70, "power", 120)
         self._apply_co_vec(co_vec)
 
         if self.power_mode == "off":
@@ -770,49 +895,67 @@ class SmartEngine:
             return lim
 
         grid = self.goal_cfg["grid"]
-        if len(grid) == 1:
-            lim = grid[0]
-            self.hw.set_limits(*lim)
-            self._log(f"[OK] Goal '{self.goal_cfg['label']}': using full 5800X3D limits ({lim[0]} W / {lim[1]} A / {lim[2]} A).")
-            return lim
-
         points = []
+        seen = set()
+
+        # Stage 4A: Coarse PPT knee with generous TDC/EDC headroom
         for idx, lim in enumerate(grid):
             if self._stopped():
                 return None
-            self._progress(0.72 + 0.08 * (idx / len(grid)), "power", 95)
-            self.hw.set_limits(*lim)
+            self._progress(0.70 + 0.06 * (idx / max(1, len(grid))), "power", 100)
             if idx > 0:
                 self.hw.cooldown(target_c=72.0, max_s=3)
-            samples = []
-            # Run all 16 threads (SMT) so CPU reaches true all-core power envelope (105..135 W)
-            b = self.hw.run_stress(mode="bench", core=-1, seconds=5.0, smt=True, sample_cb=lambda s: samples.append(s))
-            if not b.get("ok"):
-                self._log(f"   Limits {lim[0]}/{lim[1]}/{lim[2]}: test error – skipping.")
-                continue
-            m = self._summarize_bench(b, samples)
-            m["limits"] = lim
-            points.append(m)
-            self._log(
-                f"   PPT {lim[0]:3d} W / TDC {lim[1]:2d} A / EDC {lim[2]:3d} A -> "
-                f"{m['gops']:.2f} GOPS | {m['pkg_power_w']:.1f} W | {m['tdie_c']:.1f} °C | eff {m['eff']:.3f}"
-            )
+            m = self._measure_power_point(lim, tag="[Coarse] ")
+            if m:
+                points.append(m)
+                seen.add(lim)
 
         if not points:
             self.hw.set_limits(*STOCK_LIMITS)
             return STOCK_LIMITS
 
-        max_gops = max(p["gops"] for p in points)
-        min_allowed = max_gops * (1.0 - self.goal_cfg["max_loss"])
-        eligible = [p for p in points if p["gops"] >= min_allowed] or [max(points, key=lambda p: p["gops"])]
+        coarse_best = self._pick_best_power(points)
+        bp, bt, be = coarse_best["limits"]
+        lo_ppt, hi_ppt = self.goal_cfg.get("ppt_bounds", (65, 142))
 
-        obj = self.goal_cfg["objective"]
-        if obj == "perf":
-            best = max(eligible, key=lambda p: p["gops"])
-        elif obj == "edp":
-            best = max(eligible, key=lambda p: p["edp"])
-        else:
-            best = max(eligible, key=lambda p: p["eff"])
+        # Stage 4B: ±5 W fine PPT bracket around the winning knee
+        fine_candidates = []
+        for dp, dt, de in ((-5, -3, -5), (5, 3, 5)):
+            np = bp + dp
+            if lo_ppt <= np <= hi_ppt:
+                cand = (np, max(45, min(95, bt + dt)), max(75, min(140, be + de)))
+                if cand not in seen:
+                    fine_candidates.append(cand)
+
+        for idx, lim in enumerate(fine_candidates):
+            if self._stopped():
+                return None
+            self._progress(0.76 + 0.03 * (idx / max(1, len(fine_candidates))), "power", 85)
+            self.hw.cooldown(target_c=72.0, max_s=3)
+            m = self._measure_power_point(lim, tag="[Fine ±5W] ")
+            if m:
+                points.append(m)
+                seen.add(lim)
+
+        best = self._pick_best_power(points)
+        wp, wt, we = best["limits"]
+
+        # Stage 4C: Independent EDC headroom check (gives 1T/gaming boost spikes extra current headroom without extra heat!)
+        edc_cand = (wp, min(95, wt + 4), min(140, we + 15))
+        if edc_cand not in seen and edc_cand[2] > we:
+            if not self._stopped():
+                self._progress(0.79, "power", 75)
+                self.hw.cooldown(target_c=72.0, max_s=3)
+                m_edc = self._measure_power_point(edc_cand, tag="[EDC+15A] ")
+                if m_edc:
+                    # Adopt higher EDC if throughput improves OR matches within 0.3% without adding heat/power
+                    if (m_edc["gops"] >= best["gops"] * 1.003) or (
+                        m_edc["gops"] >= best["gops"] * 0.997
+                        and m_edc["pkg_power_w"] <= best["pkg_power_w"] + 1.5
+                        and m_edc["tdie_c"] <= best["tdie_c"] + 1.0
+                    ):
+                        best = m_edc
+                        self._log(f"   [OK] Extra EDC headroom adopted ({edc_cand[0]} W / {edc_cand[1]} A / {edc_cand[2]} A).")
 
         chosen = best["limits"]
         self.hw.set_limits(*chosen)
@@ -850,14 +993,17 @@ class SmartEngine:
             chosen.add(by_weak[-1]["id"])
         return chosen
 
-    def _phase_hardening(self, co_vec, limits, ranked=None, edges=None):
-        self._log("=== Phase 5/5: Risk-Weighted Multi-Pattern Hardening & Cold-Boost Soak ===")
+    def _phase_hardening(self, co_vec, limits, ranked=None, edges=None, edge_ext_proven=None):
+        self._log("=== Phase 5/5: Risk-Weighted Multi-Pattern Hardening & C6 Cold-Boost Soak ===")
         co = list(co_vec)
         self.hw.set_limits(*limits)
         ext_cores = self._select_external_cores(ranked, edges)
+        proven = set(edge_ext_proven or ())
+        # Round 1 skips redundant Prime95/y-cruncher on cores already proven in Phase 3 at >= final CO (still runs C6 transients on all 8!)
+        r1_ext = (ext_cores - proven) if self.cfg["hard_rounds"] == 1 else ext_cores
         if self.use_prime95 or self.use_ycruncher:
-            ext_list = ", ".join(f"C{c}" for c in sorted(ext_cores))
-            self._log(f"[i] All 8 cores get C6 transients + 16T full soak; Prime95/y-cruncher target cores: {ext_list}.")
+            ext_list = ", ".join(f"C{c}" for c in sorted(r1_ext)) or "all already proven in Phase 3"
+            self._log(f"[i] All 8 cores get C6 Idle-to-Boost WHEA killer + 16T full soak; Phase 5 Prime95/y-cruncher: {ext_list}.")
 
         for rnd in range(1, self.cfg["hard_rounds"] + 1):
             if self._stopped():
@@ -869,13 +1015,13 @@ class SmartEngine:
                 failed_core = None
                 fail_reason = ""
 
-                # 1. Per-core high-boost C6 transient + risk-weighted Prime95/y-cruncher verification
+                # 1. Per-core C6 Idle-to-Boost WHEA killer + remaining external Prime95/y-cruncher verification
                 for c in range(NUM_CORES):
                     if self._stopped():
                         return None, False
                     self._progress(0.82 + 0.08 * (c / NUM_CORES), "hardening", 45)
                     self._emit_core(c, status="hardening", co=co[c])
-                    run_ext = (rnd == 1) and (c in ext_cores)
+                    run_ext = (c in r1_ext) if rnd == 1 else (c in ext_cores)
                     r = self._test_core_step(
                         c, co, mode="transients", seconds=self.cfg["hard_core_s"], run_externals=run_ext
                     )
@@ -968,7 +1114,7 @@ class SmartEngine:
             self.hw.reset()
             return {"ok": False, "aborted": True}
 
-        co_vec, edges = self._phase_per_core_search(ranked)
+        co_vec, edges, edge_ext_proven = self._phase_per_core_search(ranked)
         if co_vec is None or self._stopped():
             self.hw.reset()
             return {"ok": False, "aborted": True}
@@ -978,7 +1124,9 @@ class SmartEngine:
             self.hw.reset()
             return {"ok": False, "aborted": True}
 
-        final_co, stable = self._phase_hardening(co_vec, limits, ranked=ranked, edges=edges)
+        final_co, stable = self._phase_hardening(
+            co_vec, limits, ranked=ranked, edges=edges, edge_ext_proven=edge_ext_proven
+        )
         if not stable or final_co is None or self._stopped():
             self.hw.reset()
             return {"ok": False, "aborted": self._stopped(), "stable": False}

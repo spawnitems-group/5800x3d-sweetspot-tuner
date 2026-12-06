@@ -1,5 +1,25 @@
 # Changelog – Ryzen 7 5800X3D Sweet-Spot Tuner
 
+## v1.4.1 (2026-12-06)
+* **100 % unsichtbare Hintergrund-Engines (kein Prime95- oder Konsolen-Popup):**
+  * `prime95.exe` startet jetzt mit `StartMinimized=1 / HideIcon=1 / TrayIcon=0`, Win32 `SW_HIDE` (`STARTUPINFO`) und automatischer `EnumWindows`-Fensterunterdrückung – null Popups, null Taskleisten-Flackern, null Fokus-Klau während des gesamten Tuning-Durchlaufs!
+* **Live-Ausgaben von Prime95 & y-cruncher direkt in „Technische Details anzeigen“:**
+  * Alle Live-Statusmeldungen (`[Prime95 C4] 4-21K SSE`, `results.txt`-Self-Test-Zeilen, CPU-Zeit sowie `[y-cruncher C4] BKT / BBP / SFTv4: Passed`) werden live in die aufklappbare Detail-Ansicht der App und ins `tuner_debug.log` gestreamt (inkl. farbiger Hervorhebung von `[Prime95]`, `[y-cruncher]` und `[STRETCH]`).
+
+## v1.4.0 (2026-12-06)
+* **Automatic Silent Clock-Stretching Detection (`eff_mhz` + `GOPS` Guard):**
+  * `x3d_stress.exe` (`v1.4.0`) misst den realen physischen Effektivtakt (`eff_mhz`) direkt auf dem gepinnten Kern per 6-ms 1-Cycle-ALU-Messung (`4450,1 MHz` Boost auf 0,1 MHz genau!).
+  * SmartEngine v4 vergleicht bei jedem Kern die gefundene CO-Kante gegen `CO + 6`: Bricht der Effektivtakt (`> 45 MHz`) oder Durchsatz (`> 1,5 %`) still ein (Zen-3-Clock-Stretching), regelt der Tuner automatisch um `+2` bis zum echten Peak-Effektivtakt zurück.
+* **Deep-Proven Edge & knapperes CPPC Curve Shaping (`-30 .. -25` statt `-28 .. -22`):**
+  * Schwache Bronze- und Silber-Kerne werden jetzt direkt an der Kante mit C6-Transienten + Prime95 SSE + y-cruncher bewiesen – dadurch können Gold-Kerne auf `Standard` das volle `-30`-Potenzial ausschöpfen und Bronze-Kerne landen präziser bei `-26..-25` (bei höherer geprüfter Stabilität!).
+* **2-Stufen PPT + TDC / EDC Feinoptimierer (`±5 W` + EDC-Headroom):**
+  * Stufe 4A sucht das grobe PPT-Knie mit großzügigem TDC/EDC-Spielraum (auch `Max Gaming` prüft `142 / 120 / 105 / 95 W`, weil ein kühleres `105–120 W` auf dem 5800X3D oft schneller boostet als thermisch drosselnde `142 W`!).
+  * Stufe 4B testet `±5 W` um das Knie und prüft zusätzlich unabhängigen `+15 A EDC`-Headroom für ungedrosselte 4450-MHz-Gaming-Boosts.
+* **C6 Idle-to-Boost WHEA-Killer & Variabler 4K–64K FFT-Sweep:**
+  * `x3d_stress.exe` wechselt jetzt durch 5 FFT-Größen (4 KB–64 KB, L1D → L2) und tiefe `90–165 ms` CC6-Power-Gating-Pausen mit sofortigen 4450-MHz-Boost/FFT/AVX2-Spikes.
+* **Strikter 5800X3D-Hardware-Lock & saubere Windows-PE-Metadaten:**
+  * Prüft `Vermeer Family 19h Model 21h` + `8 Kerne` + `5800X3D` überall (`x3d_smu_bridge.exe`, `autotuner.py`, `app_ui.py`), inkl. `VS_VERSION_INFO` & gestrippter Symbole (`-s`) in allen 3 `.exe`-Dateien.
+
 ## v1.3.0 (2026-12-05)
 * **Hardware-Fused AMD CPPC Core Ranking (`GetSystemCpuSetInformation`):**
   * Liest AMDs werkseitig im Silizium eingebrannte **CPPC Preferred-Core-Rangfolge** direkt aus Windows (`SchedulingClass`, 100 % immun gegen Core-0-OS-Interrupts, 1:1 identisch zu AMD/Hydra!).

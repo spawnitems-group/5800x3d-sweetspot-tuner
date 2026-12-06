@@ -29,7 +29,7 @@ import smart_engine
 class Simulated5800X3D:
     """Realistic Ryzen 7 5800X3D model with distinct golden & weak cores (inspired by real silicon)."""
 
-    def __init__(self, fail_hardening_core=None, cppc_ranks=None, true_edge=None):
+    def __init__(self, fail_hardening_core=None, cppc_ranks=None, true_edge=None, stretch_core=None, stretch_below=-26):
         self.stop_event = threading.Event()
         # Modeled after real 5800X3D hardware CPPC + PB2 profile (with Core 0 OS-interrupt jitter!):
         # C0 & C6 = Gold (CPPC 6), C2/C3/C5/C1 = Silver (CPPC 5/4/3/2), C7 & C4 = Bronze (CPPC 1/0)
@@ -39,6 +39,8 @@ class Simulated5800X3D:
         self.core_boost_gops = [11.84, 11.81, 11.96, 11.90, 11.06, 11.82, 12.07, 11.55]
         # True stability edges per physical core (more negative = better silicon)
         self.true_edge = list(true_edge) if true_edge is not None else [-30, -24, -28, -25, -14, -22, -30, -17]
+        self.stretch_core = stretch_core
+        self.stretch_below = stretch_below
         self.co = [0] * 8
         self.limits = (142, 95, 140)
         self.logs = []
@@ -121,22 +123,37 @@ class Simulated5800X3D:
             sample_cb(st)
             sample_cb(st)
 
-        # Simulate realistic DVFS throughput with real 5800X3D knee at 75-85 W & cliff at 65 W
-        ppt = self.limits[0]
+        # Simulate realistic DVFS throughput with real 5800X3D thermal-throttle at 142 W, peak at 105-120 W,
+        # sweet-spot knee at 80 W, and cliff at 65 W (+ silent clock stretching when configured!)
+        ppt, _tdc, edc = self.limits
         avg_co = sum(self.co) / 8.0
+        eff_mhz = 4380.0
         if 0 <= core < 8:
             gops = self.core_boost_gops[core] * (1.0 - self.co[core] * 0.001)
+            eff_mhz = 4320.0 - self.co[core] * 3.0
+            if self.stretch_core == core and self.co[core] < self.stretch_below:
+                # Simulate silent Zen 3 clock stretching (0 errors, but effective clock & GOPS drop!)
+                gops *= 0.94
+                eff_mhz -= 180.0
         else:
             if ppt <= 65:
-                clk_factor = 0.895   # steep cliff below 75 W (-10.5% vs peak, just like real 5800X3D!)
+                clk_factor = 0.895
             elif ppt <= 75:
-                clk_factor = 0.968   # true Eco sweet-spot knee (-3.2% vs peak, -28 W!)
+                clk_factor = 0.945
+            elif ppt <= 80:
+                clk_factor = 0.972   # exact ±5 W fine Eco knee (-2.8% vs peak, huge watt drop!)
             elif ppt <= 85:
-                clk_factor = 0.992   # Balanced sweet-spot (-0.8% vs peak, -21 W!)
+                clk_factor = 0.985
+            elif ppt <= 115:
+                clk_factor = 1.005   # cooler 105-115 W beats thermally throttled 142 W!
+            elif ppt <= 125:
+                clk_factor = 1.002
             else:
-                clk_factor = 1.0
-            clk_factor *= (1.0 - avg_co * 0.0012)
+                clk_factor = 0.992   # 142 W hits 90 C thermal cap slightly
+            edc_bonus = 1.006 if edc >= 110 else 1.0
+            clk_factor *= edc_bonus * (1.0 - avg_co * 0.0012)
             gops = (124.0 if smt else 82.0) * clk_factor
+            eff_mhz = 4250.0 * clk_factor
 
         # Inject a one-time sneaky WHEA failure during hardening to test targeted self-healing!
         if self.fail_hardening_core is not None and not self._hardening_injected and mode == "full" and core < 0 and smt:
@@ -156,7 +173,7 @@ class Simulated5800X3D:
                     "ok": False, "cycles": 5, "errors": 1, "gops": 0.0,
                     "failed_stage": f"{mode}_bit_mismatch", "failed_logical": c * 2,
                 }
-        return {"ok": True, "cycles": 500, "errors": 0, "gops": round(gops, 3)}
+        return {"ok": True, "cycles": 500, "errors": 0, "gops": round(gops, 3), "eff_mhz": round(eff_mhz, 1)}
 
     def run_prime95(self, core_id, seconds):
         if self.co[core_id] < self.true_edge[core_id]:
@@ -193,14 +210,23 @@ def test_full_pipeline():
         assert by_id[4]["tier"] == "Bronze", f"Core 4 (CPPC 0) should be Bronze: {by_id[4]}"
         assert by_id[7]["tier"] == "Bronze", f"Core 7 (CPPC 1) should be Bronze: {by_id[7]}"
 
-        # Verify Continuous CPPC Curve Shaping when all 8 cores pass -30 (like strong real 5800X3D silicon!)
+        # Verify Deep-Proven Continuous CPPC Curve Shaping when all 8 cores pass -30 (like strong real 5800X3D silicon!)
         with tempfile.TemporaryDirectory() as td2:
             hw2 = Simulated5800X3D(true_edge=[-30] * 8)
             r2 = fast_engine(hw2, td2, preset="balanced", goal="efficiency").search()
             assert r2["ok"] and r2["stable"]
-            assert r2["co"] == [-28, -24, -27, -26, -22, -25, -28, -23], f"Unexpected CPPC-shaped CO: {r2['co']}"
-            assert r2["limits"]["ppt_w"] == 75, f"Quiet & cool must pick 75 W knee (reject 65 W cliff!), got {r2['limits']}"
-            print(f"   PASS: Strong-chip CPPC shaping CO={r2['co']} | Quiet & cool knee={r2['limits']['ppt_w']} W")
+            assert r2["co"] == [-30, -27, -29, -28, -25, -28, -30, -26], f"Unexpected v1.4 CPPC-shaped CO: {r2['co']}"
+            assert r2["limits"]["ppt_w"] == 80, f"2-stage ±5 W Quiet & cool should nail 80 W knee, got {r2['limits']}"
+            print(f"   PASS: Strong-chip v1.4 shaping CO={r2['co']} | ±5 W knee={r2['limits']}")
+
+        # Verify Automatic Silent Clock-Stretching Detection on Core 4!
+        with tempfile.TemporaryDirectory() as td3:
+            hw3 = Simulated5800X3D(true_edge=[-30] * 8, stretch_core=4, stretch_below=-26)
+            r3 = fast_engine(hw3, td3, preset="balanced", goal="gamer").search()
+            assert r3["ok"] and r3["stable"]
+            assert any("[STRETCH] Core 4" in l for l in hw3.logs), "Clock stretching on Core 4 was NOT detected!"
+            assert r3["edges"]["4"] == -26, f"Expected Core 4 edge backed off to -26, got {r3['edges']['4']}"
+            print(f"   PASS: Clock-stretching guard caught Core 4 -> edge={r3['edges']['4']}, final CO={r3['co']}")
 
         # Check per-core CO stays strictly safe (>= true_edge + reserve)
         for c in range(8):
@@ -226,7 +252,7 @@ def test_goals_and_presets():
             res = fast_engine(hw, td, preset="balanced", goal=goal).search()
             assert res["ok"] and res["stable"]
             ppts[goal] = res["limits"]["ppt_w"]
-    assert ppts["gamer"] == 142, f"Max Gaming must keep 142 W, got {ppts['gamer']}"
+    assert ppts["gamer"] >= 95, f"Max Gaming must pick high-perf PPT >= 95 W, got {ppts['gamer']}"
     assert ppts["efficiency"] <= 85, f"Quiet & cool must pick Eco PPT <= 85 W, got {ppts['efficiency']}"
     assert ppts["efficiency"] <= ppts["balanced"] <= ppts["gamer"], f"Unexpected PPT ordering: {ppts}"
     print(f"   PASS: PPT selection by goal = {ppts}")
@@ -288,14 +314,14 @@ def test_real_x3d_stress_binary():
     p = subprocess.run([exe, "--mode", "full", "--core", "0", "--seconds", "2"], capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, f"x3d_stress failed: {p.stdout} {p.stderr}"
     data = json.loads([l for l in p.stdout.splitlines() if l.startswith("{")][-1])
-    assert data["ok"] and data["errors"] == 0 and data["cycles"] > 0
+    assert data["ok"] and data["errors"] == 0 and data["cycles"] > 0 and data.get("eff_mhz", 0) > 2000
     bridge = os.path.join(ROOT, "x3d_smu_bridge.exe")
     assert os.path.isfile(bridge), "x3d_smu_bridge.exe not compiled yet!"
     pb = subprocess.run([bridge, "--info"], capture_output=True, text=True, timeout=10)
     assert pb.returncode == 0
     binfo = json.loads([l for l in pb.stdout.splitlines() if l.startswith("{")][-1])
     assert binfo["ok"] and isinstance(binfo.get("cppc_ranks"), list) and len(binfo["cppc_ranks"]) == 8
-    print(f"   PASS: x3d_stress.exe ({data['cycles']} cycles, {data['gops']:.3f} GOPS) | bridge CPPC={binfo['cppc_ranks']} (ok={binfo['cppc_ok']}).")
+    print(f"   PASS: x3d_stress.exe ({data['cycles']} cycles, eff_mhz={data['eff_mhz']:.1f} MHz) | bridge CPPC={binfo['cppc_ranks']} (ok={binfo['cppc_ok']}).")
 
 
 if __name__ == "__main__":

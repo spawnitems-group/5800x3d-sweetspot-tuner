@@ -506,12 +506,43 @@ def _proc_cpu_seconds(pid):
         ctypes.windll.kernel32.CloseHandle(h)
 
 
+def _hide_process_windows(pid):
+    """Hides any top-level Win32 GUI window owned by `pid` (e.g. prime95.exe) so nothing pops up or steals focus."""
+    if os.name != "nt" or not pid:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        SW_HIDE = 0
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def cb(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                wpid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value == pid:
+                    user32.ShowWindow(hwnd, SW_HIDE)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(cb), 0)
+    except Exception:
+        pass
+
+
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return si
+
+
 # ---------------------------------------------------------------------------
 # Prime95 Runner (Single-Core SSE Small FFT 4-21K -> Max Boost 4450 MHz!)
 # ---------------------------------------------------------------------------
-def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft_max=21):
-    """Runs Prime95 in silent single-core SSE torture mode pinned to physical core_id (logical core_id*2).
-    Detects results.txt errors, unexpected exit, and worker CPU-time stalls (stopped worker thread)."""
+def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft_max=21, log_cb=None):
+    """Runs Prime95 completely hidden (no popup, no taskbar flash) in single-core SSE torture mode pinned to
+    physical core_id (logical core_id*2). Streams live results.txt status into `log_cb` (Technical Details view)."""
     exe = find_prime95(work_dir)
     if not exe:
         return {"ok": True, "skipped": True, "reason": "Prime95 not installed"}
@@ -528,13 +559,18 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
     except OSError:
         pass
 
-    # Write deterministic silent single-thread SSE torture config (no dialogs, no PrimeNet)
+    # Write deterministic silent single-thread SSE torture config (no dialogs, no tray icon, no PrimeNet)
     with open(prime_txt, "w", encoding="ascii") as f:
         f.write(
             "V24OptionsConverted=1\n"
             "WGUID_version=2\n"
             "StressTester=1\n"
             "UsePrimenet=0\n"
+            "StartMinimized=1\n"
+            "TrayIcon=0\n"
+            "NoIcon=1\n"
+            "HideIcon=1\n"
+            "MergeWindows=1\n"
             "MinTortureFFT=%d\n"
             "MaxTortureFFT=%d\n"
             "TortureMem=0\n"
@@ -549,23 +585,36 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
             "CpuSupportsAVX2=0\n"
             "CpuSupportsFMA3=0\n"
             "CpuSupportsAVX512F=0\n"
+            "HideIcon=1\n"
+            "TrayIcon=0\n"
         )
 
     proc = None
     try:
+        if log_cb:
+            log_cb(f"   [Prime95 C{core_id}] Starting silent {fft_min}-{fft_max}K SSE Small FFT ({seconds:.0f}s) ...")
         proc = subprocess.Popen(
             [exe, "-t"],
             cwd=pdir,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            startupinfo=_hidden_startupinfo(),
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         _set_proc_affinity(proc.pid, [core_id * 2])
+
+        # Rapidly suppress any initial GUI window Prime95 tries to show during startup
+        for _ in range(10):
+            if proc.poll() is not None:
+                break
+            _hide_process_windows(proc.pid)
+            time.sleep(0.05)
 
         t0 = time.monotonic()
         last_cpu = 0.0
         last_t = t0
         stall_strikes = 0
+        seen_lines = 0
 
         while True:
             now = time.monotonic()
@@ -575,13 +624,20 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
             if stop_event and stop_event.is_set():
                 return {"ok": False, "aborted": True, "reason": "Stopped by user"}
 
+            _hide_process_windows(proc.pid)
+
             if proc.poll() is not None:
                 return {"ok": False, "reason": f"Prime95 exited early (code {proc.returncode}) on core {core_id}"}
 
-            # Check results.txt live for immediate fail-fast
+            # Check results.txt live for immediate fail-fast & stream new lines to Technical Details
             if os.path.exists(res_file):
                 try:
                     txt = open(res_file, encoding="utf-8", errors="ignore").read()
+                    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                    if log_cb and len(lines) > seen_lines:
+                        for ln in lines[seen_lines:]:
+                            log_cb(f"   [Prime95 C{core_id}] {ln[:110]}")
+                        seen_lines = len(lines)
                     m = P95_ERR_RE.search(txt)
                     if m:
                         return {"ok": False, "reason": f"Prime95 error on core {core_id}: {m.group(0)}"}
@@ -603,12 +659,16 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
                     last_cpu = cpu_s
                 last_t = now
 
-            time.sleep(0.35)
+            time.sleep(0.25)
 
         total_cpu = _proc_cpu_seconds(proc.pid) or seconds
         # Final results.txt check
         if os.path.exists(res_file):
             txt = open(res_file, encoding="utf-8", errors="ignore").read()
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            if log_cb and len(lines) > seen_lines:
+                for ln in lines[seen_lines:]:
+                    log_cb(f"   [Prime95 C{core_id}] {ln[:110]}")
             m = P95_ERR_RE.search(txt)
             if m:
                 return {"ok": False, "reason": f"Prime95 error on core {core_id}: {m.group(0)}"}
@@ -616,7 +676,10 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
         if seconds >= 10 and total_cpu < seconds * 0.50:
             return {"ok": False, "reason": f"Prime95 CPU time too low on core {core_id} ({total_cpu:.1f}s / {seconds}s)"}
 
-        return {"ok": True, "engine": "prime95", "core": core_id, "elapsed_s": round(time.monotonic() - t0, 1)}
+        el = round(time.monotonic() - t0, 1)
+        if log_cb:
+            log_cb(f"   [Prime95 C{core_id}] PASS ({fft_min}-{fft_max}K SSE, CPU {total_cpu:.1f}s / {el:.1f}s, 0 errors)")
+        return {"ok": True, "engine": "prime95", "core": core_id, "elapsed_s": el, "cpu_s": round(total_cpu, 1)}
     finally:
         if proc and proc.poll() is None:
             try:
@@ -632,9 +695,9 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
 # ---------------------------------------------------------------------------
 # y-cruncher Runner (Zen 3 X3D BKT/BBP/SFTv4/VT3 bursts pinned to core*2)
 # ---------------------------------------------------------------------------
-def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4")):
-    """Runs y-cruncher stress config pinned to physical core_id (logical core_id*2).
-    Judges output STRICTLY after 'Allocating Memory' to prevent menu false positives."""
+def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4"), log_cb=None):
+    """Runs y-cruncher completely hidden pinned to physical core_id (logical core_id*2).
+    Judges output STRICTLY after 'Allocating Memory' and streams live test results into `log_cb`."""
     exe = find_ycruncher(work_dir)
     if not exe:
         return {"ok": True, "skipped": True, "reason": "y-cruncher not installed"}
@@ -668,6 +731,8 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
     out_fh = None
     try:
         t0 = time.monotonic()
+        if log_cb:
+            log_cb(f"   [y-cruncher C{core_id}] Starting silent {'/'.join(tests)} burst ({seconds:.0f}s) ...")
         out_fh = open(out_path, "w", encoding="utf-8", errors="ignore")
         proc = subprocess.Popen(
             [exe, "skip-warnings", "config", cfg_path],
@@ -675,11 +740,13 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
             stdin=subprocess.DEVNULL,
             stdout=out_fh,
             stderr=subprocess.STDOUT,
+            startupinfo=_hidden_startupinfo(),
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         _set_proc_affinity(proc.pid, [core_id * 2])
 
         timeout_s = seconds + 45
+        seen_yc = set()
         while proc.poll() is None:
             if stop_event and stop_event.is_set():
                 proc.terminate()
@@ -687,7 +754,21 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
             if time.monotonic() - t0 > timeout_s:
                 proc.kill()
                 return {"ok": False, "reason": f"y-cruncher hung/timeout on core {core_id}"}
-            time.sleep(0.3)
+            if log_cb and os.path.exists(out_path):
+                try:
+                    raw_live = ANSI_RE.sub("", open(out_path, encoding="utf-8", errors="ignore").read())
+                    mk = raw_live.find("Allocating Memory")
+                    if mk >= 0:
+                        for ln in raw_live[mk:].splitlines():
+                            m = YC_RUN_RE.search(ln.strip())
+                            if m:
+                                entry = f"{m.group(1)}: {m.group(2).strip()}"
+                                if entry not in seen_yc:
+                                    seen_yc.add(entry)
+                                    log_cb(f"   [y-cruncher C{core_id}] {entry}")
+                except OSError:
+                    pass
+            time.sleep(0.35)
 
         out_fh.close()
         out_fh = None
@@ -715,6 +796,10 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
                 continue
             m = YC_RUN_RE.search(s)
             if m:
+                entry = f"{m.group(1)}: {m.group(2).strip()}"
+                if log_cb and entry not in seen_yc:
+                    seen_yc.add(entry)
+                    log_cb(f"   [y-cruncher C{core_id}] {entry}")
                 if "passed" in m.group(2).lower():
                     passed += 1
                 else:
@@ -729,6 +814,8 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
         if elapsed < seconds * 0.65:
             return {"ok": False, "reason": f"y-cruncher ended too early on core {core_id} ({elapsed:.1f}s / {seconds}s)"}
 
+        if log_cb:
+            log_cb(f"   [y-cruncher C{core_id}] PASS ({passed} tests passed in {elapsed:.1f}s, 0 errors)")
         return {"ok": True, "engine": "ycruncher", "core": core_id, "passed": passed, "elapsed_s": round(elapsed, 1)}
     finally:
         if proc and proc.poll() is None:

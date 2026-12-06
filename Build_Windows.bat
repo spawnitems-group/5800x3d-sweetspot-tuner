@@ -2,7 +2,9 @@
 rem Builds x3d_stress.exe, x3d_smu_bridge.exe (g++ MinGW-w64 or MSVC) and the one-folder tuner exe (PyInstaller).
 setlocal
 cd /d "%~dp0"
-set "PY=python"
+set "PY=C:\Program Files\Python\python.exe"
+if not exist "%PY%" set "PY=python"
+"%PY%" make_version_info.py
 
 echo === 1/3 C++ Engines (x3d_stress.exe + x3d_smu_bridge.exe) ===
 where g++ >nul 2>&1
@@ -21,15 +23,16 @@ echo No C++ compiler found - keeping existing x3d_stress.exe and x3d_smu_bridge.
 goto exe
 
 :build_gcc
-g++ -O2 -std=c++17 -mavx2 -mfma -static x3d_stress.cpp -lwinmm -o x3d_stress.exe
+windres x3d_stress.rc -O coff -o x3d_stress_res.o
+g++ -O2 -s -std=c++17 -mavx2 -mfma -static x3d_stress.cpp x3d_stress_res.o -lwinmm -o x3d_stress.exe
 if errorlevel 1 echo STRESS BUILD FAILED
-g++ -O2 -std=c++17 -static x3d_smu_bridge.cpp -o x3d_smu_bridge.exe
+windres x3d_smu_bridge.rc -O coff -o x3d_smu_bridge_res.o
+g++ -O2 -s -std=c++17 -static x3d_smu_bridge.cpp x3d_smu_bridge_res.o -o x3d_smu_bridge.exe
 if errorlevel 1 echo BRIDGE BUILD FAILED
 
 :exe
 echo === 2/3 Version info & PyInstaller (one-folder, no UPX) ===
 "%PY%" -m pip show pyinstaller >nul 2>&1 || "%PY%" -m pip install --quiet "pyinstaller>=6.10,<7"
-"%PY%" make_version_info.py
 "%PY%" -m PyInstaller --noconfirm --clean --onedir --noupx --windowed --uac-admin --version-file version_info.txt ^
   --hidden-import i18n_de --hidden-import i18n_es --hidden-import i18n_fr --hidden-import i18n_pt ^
   --hidden-import i18n_uk --hidden-import i18n_zh --hidden-import i18n_ja --hidden-import i18n_hi --hidden-import i18n_ar ^
@@ -44,7 +47,7 @@ robocopy dist\5800X3D_SweetSpot_Tuner\_internal _internal /E /NFL /NDL /NJH /NJS
 copy /y dist\5800X3D_SweetSpot_Tuner\5800X3D_SweetSpot_Tuner.exe . >nul
 rmdir /s /q build 2>nul
 rmdir /s /q dist 2>nul
-del /q *.spec *.obj version_info.txt 2>nul
+del /q *.spec *.obj *.rc *_res.o version_info.txt 2>nul
 
 echo === 3/3 Optional code signing ===
 if exist sign_config.bat call sign_config.bat

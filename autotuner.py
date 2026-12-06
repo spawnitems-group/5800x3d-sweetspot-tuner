@@ -458,16 +458,16 @@ class X3DAutoTuner:
         return {"ok": False, "reason": f"x3d_stress exit {proc.returncode}"}
 
     def run_prime95(self, core_id, seconds):
-        return stress_pack.run_prime95_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event)
+        return stress_pack.run_prime95_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event, log_cb=self.log)
 
     def run_ycruncher(self, core_id, seconds):
-        return stress_pack.run_ycruncher_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event)
+        return stress_pack.run_ycruncher_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event, log_cb=self.log)
 
     # ------------------------------------------------------------------ Public actions
     def run_tuning(self):
         try:
             with open(LOG_FILE, "w", encoding="utf-8") as f:
-                f.write(f"=== Ryzen 7 5800X3D Sweet-Spot Tuner v1.3.0 ({datetime.datetime.now().isoformat()}) ===\n")
+                f.write(f"=== Ryzen 7 5800X3D Sweet-Spot Tuner v1.4.1 ({datetime.datetime.now().isoformat()}) ===\n")
         except OSError:
             pass
 

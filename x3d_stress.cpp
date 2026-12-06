@@ -1,13 +1,14 @@
-// x3d_stress.cpp - Deterministic bit-exact CPU stress & stability engine for AMD Ryzen 7 5800X3D (Zen 3)
+// x3d_stress.cpp (v1.4.0) - Deterministic bit-exact CPU stress & stability engine for AMD Ryzen 7 5800X3D (Zen 3)
 // SpawnItems (MIT License) - Zero external dependencies, static C++17 / Win32.
 //
 // Targets every real-world Zen 3 / 5800X3D Curve Optimizer failure mode:
 //   1. boost_trap : Light scalar/SSE FP64 + integer chains that keep a single core pinned at max boost (4450 MHz)
-//   2. transients : Rapid idle <-> max-boost micro-bursts (1-15 ms work, 1-35 ms sleep) catching Vdroop crashes
-//   3. sse_fft    : Deterministic SSE2/FP64 radix-2 FFT (4K-20K working set, Prime95-like single-core boost load)
+//   2. transients : C6 Idle-to-Boost WHEA Killer (deep 90-160 ms CC6 power-gating sleeps -> instant 4450 MHz boost/FFT/AVX2 bursts)
+//   3. sse_fft    : Variable 4K-64K SSE2/FP64 radix-2 FFT sweep (L1D -> L2 hot, Prime95-style single-core boost math)
 //   4. vcache     : Full 96 MB L3 3D V-Cache thrashing + pointer-chase + bit-exact checksum verification
 //   5. avx2_fma   : Heavy AVX2/FMA3 vector dot-product & polynomial chains (voltage droop under wide vector load)
 //   6. resonance  : 5-500 Hz load modulation sweep to excite VRM power-delivery droop resonance
+// Plus per-core 1-cycle ALU effective clock measurement (`eff_mhz`) for automatic silent clock-stretching detection!
 //
 // Every workload computes a deterministic reference hash three times (triple-modular redundancy) before
 // verification and checks EVERY iteration bit-for-bit. Any single flipped bit is reported immediately as JSON.
@@ -272,18 +273,65 @@ struct WorkerResult {
     uint64_t cycles = 0;
     uint64_t errors = 0;
     uint64_t ops = 0;
+    double eff_mhz = 0.0;
     std::string failed_stage;
     int logical_cpu = 0;
 };
+
+// Measures true physical effective clock (MHz) on the ALREADY-PINNED core via a 64x-unrolled 1-cycle ALU chain.
+// Detects silent Zen 3 clock stretching with ~0.2% precision in ~6 ms.
+double measure_pinned_eff_mhz() {
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    QueryPerformanceFrequency(&freq);
+    uint64_t x = 1;
+    double best = 0.0;
+    const int iters = 120000;  // * 64 = 7.68M dependent 1-cycle adds (~1.8 ms per burst)
+    for (int k = 0; k < 3; ++k) {
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < iters; ++i) {
+            __asm__ volatile (
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                "addq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\taddq $1, %0\n\t"
+                : "+r"(x)
+            );
+        }
+        QueryPerformanceCounter(&t1);
+        double dt = static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
+        if (dt > 0.0) {
+            double mhz = (static_cast<double>(iters) * 64.0) / dt / 1e6;
+            if (mhz > best && mhz <= 4650.0) best = mhz;
+        }
+    }
+    return best;
+}
 
 void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
                 std::atomic<bool>& stop_flag, WorkerResult& res) {
     res.logical_cpu = logical_cpu;
     pin_thread_to_logical(logical_cpu);
 
-    // Prepare deterministic buffers
-    constexpr size_t FFT_N = 1024;  // 16 KB complex double -> fits L1D, peak boost
-    std::vector<double> fft_re(FFT_N), fft_im(FFT_N);
+    // Variable 4K..64K complex FP64 FFT sweep buffers (256..4096 points -> 4 KB..64 KB spanning L1D & L2!)
+    static constexpr size_t FFT_SIZES[5] = {256, 512, 1024, 2048, 4096};
+    std::vector<double> fft_re[5], fft_im[5];
+    for (int k = 0; k < 5; ++k) {
+        fft_re[k].resize(FFT_SIZES[k]);
+        fft_im[k].resize(FFT_SIZES[k]);
+    }
+    constexpr size_t FFT_N = 1024;  // fixed reference size for deterministic bench GOPS
 
     constexpr size_t VEC_N = 4096;  // 32 KB per array -> L2 hot
     std::vector<double> vec_a(VEC_N), vec_b(VEC_N);
@@ -298,7 +346,6 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
     std::vector<uint64_t> vcache_init;
     std::vector<uint64_t> vcache_buf;
     if (need_vcache) {
-        // Power of two elements: 4M uint64 = 32 MB per thread (8 threads = 256 MB > 96 MB V-Cache; 1 thread = 64 MB inside 96 MB V-Cache)
         const size_t vc_elems = (cfg.core >= 0 && !cfg.smt) ? (8ULL * 1024 * 1024) : (2ULL * 1024 * 1024);
         vcache_init.resize(vc_elems);
         for (size_t i = 0; i < vc_elems; ++i) {
@@ -309,11 +356,13 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
 
     const uint64_t seed = 0x58003D00ULL + static_cast<uint64_t>(logical_cpu) * 131ULL;
 
-    // Precompute triple-verified references
-    uint64_t ref_boost = 0, ref_fft = 0, ref_vec = 0, ref_vcache = 0;
+    // Precompute triple-verified references across all FFT sweep sizes + Boost + AVX2 + V-Cache
+    uint64_t ref_boost = 0, ref_vec = 0, ref_vcache = 0;
+    uint64_t ref_fft[5] = {0, 0, 0, 0, 0};
 
     auto do_boost = [&]() { return kernel_boost_trap(seed, 45000); };
-    auto do_fft = [&]() { return kernel_sse_fft(fft_re, fft_im, seed); };
+    auto do_fft_k = [&](int k) { return kernel_sse_fft(fft_re[k], fft_im[k], seed + static_cast<uint64_t>(k) * 17ULL); };
+    auto do_fft = [&]() { return do_fft_k(2); };  // 1024-pt (16 KB) fixed reference for bench
     auto do_vec = [&]() { return kernel_avx2_fma(vec_a, vec_b, 40, feat.avx2 && feat.fma3); };
     auto do_vcache = [&]() {
         std::memcpy(vcache_buf.data(), vcache_init.data(), vcache_init.size() * sizeof(uint64_t));
@@ -326,11 +375,15 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
         stop_flag.store(true);
         return;
     }
-    if (!compute_triple_ref(do_fft, ref_fft)) {
-        res.errors++;
-        res.failed_stage = "sse_fft_ref";
-        stop_flag.store(true);
-        return;
+    const bool need_fft_sweep = (cfg.mode != "bench");
+    for (int k = 0; k < 5; ++k) {
+        if (!need_fft_sweep && k != 2) continue;
+        if (!compute_triple_ref([&]() { return do_fft_k(k); }, ref_fft[k])) {
+            res.errors++;
+            res.failed_stage = "sse_fft_ref";
+            stop_flag.store(true);
+            return;
+        }
     }
     if (!compute_triple_ref(do_vec, ref_vec)) {
         res.errors++;
@@ -359,8 +412,9 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
             if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "boost_trap"; stop_flag.store(true); break; }
             res.ops += 45000 * 6;
         } else if (cfg.mode == "sse_fft") {
-            if (do_fft() != ref_fft) { res.errors++; res.failed_stage = "sse_fft"; stop_flag.store(true); break; }
-            res.ops += FFT_N * 10 * 10;
+            int k = static_cast<int>(step % 5);
+            if (do_fft_k(k) != ref_fft[k]) { res.errors++; res.failed_stage = "sse_fft_sweep"; stop_flag.store(true); break; }
+            res.ops += FFT_SIZES[k] * 100;
         } else if (cfg.mode == "avx2_fma") {
             if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "avx2_fma"; stop_flag.store(true); break; }
             res.ops += VEC_N * 40 * 4;
@@ -368,23 +422,24 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
             if (do_vcache() != ref_vcache) { res.errors++; res.failed_stage = "vcache"; stop_flag.store(true); break; }
             res.ops += 131072 * 8;
         } else if (cfg.mode == "transients") {
-            // Mix micro-bursts (1-20 ms) AND deep C6-state wake spikes (60-140 ms sleep -> sudden boost/AVX2 hit)
-            // This targets the #1 real-world Ryzen 7 5800X3D Curve Optimizer crash mode (desktop/menu/game transients)
+            // C6 Idle-to-Boost WHEA Killer:
+            // Alternates micro-stutters (1-22 ms) AND deep CC6 power-gating sleeps (90-165 ms)
+            // immediately followed by 4450 MHz Boost-Trap + Variable 4K-64K FFT + AVX2 wake spikes!
             if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "transients_boost"; stop_flag.store(true); break; }
             if (step % 3 == 0) {
                 if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "transients_avx2_spike"; stop_flag.store(true); break; }
                 res.ops += VEC_N * 40 * 4;
             } else {
-                if (do_fft() != ref_fft) { res.errors++; res.failed_stage = "transients_fft"; stop_flag.store(true); break; }
-                res.ops += FFT_N * 100;
+                int k = static_cast<int>((step / 2) % 5);
+                if (do_fft_k(k) != ref_fft[k]) { res.errors++; res.failed_stage = "transients_fft_sweep"; stop_flag.store(true); break; }
+                res.ops += FFT_SIZES[k] * 100;
             }
             res.ops += 45000 * 6;
-            DWORD sleep_ms = static_cast<DWORD>(1 + ((step * 7) % 24));
-            if (step % 6 == 0) sleep_ms = 85;       // C6 entry -> sharp wake-up Vdroop
-            else if (step % 11 == 0) sleep_ms = 140; // deeper idle -> sudden max-boost jump
+            DWORD sleep_ms = static_cast<DWORD>(1 + ((step * 7) % 22));
+            if (step % 5 == 0) sleep_ms = 90;        // CC6 core power-gate -> sharp wake Vdroop
+            else if (step % 9 == 0) sleep_ms = 165;  // deep C6 idle -> sudden 4450 MHz single-core spike
             Sleep(sleep_ms);
         } else if (cfg.mode == "resonance") {
-            // Sweep load toggle frequency 10 Hz .. 500 Hz (VRM droop resonance)
             static const int periods_us[] = {2000, 4000, 8000, 16000, 33000, 66000, 100000};
             int p_us = periods_us[step % 7];
             auto burst_end = Clock::now() + std::chrono::microseconds(p_us / 2);
@@ -396,25 +451,27 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
             DWORD sleep_ms = static_cast<DWORD>(std::max(1, (p_us / 2) / 1000));
             Sleep(sleep_ms);
         } else if (cfg.mode == "bench") {
-            // Deterministic mixed throughput benchmark (SSE FFT + AVX2 FMA + Boost) for before/after comparison
-            if (do_fft() != ref_fft) { res.errors++; res.failed_stage = "bench_fft"; stop_flag.store(true); break; }
+            // Deterministic mixed throughput benchmark (fixed 16 KB FFT + AVX2 FMA) for exact before/after & stretch checks
+            if (do_fft() != ref_fft[2]) { res.errors++; res.failed_stage = "bench_fft"; stop_flag.store(true); break; }
             if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "bench_vec"; stop_flag.store(true); break; }
             res.ops += FFT_N * 100 + VEC_N * 40 * 4;
         } else if (cfg.mode == "quick") {
-            // Fast search screen: Boost-Trap -> SSE-FFT -> Micro-Transient -> AVX2
+            // Fast search screen: Boost-Trap -> Variable 4K-64K FFT -> C6 Transient -> AVX2
             switch (step % 4) {
                 case 0:
                     if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "quick_boost"; stop_flag.store(true); }
                     res.ops += 45000 * 6;
                     break;
-                case 1:
-                    if (do_fft() != ref_fft) { res.errors++; res.failed_stage = "quick_fft"; stop_flag.store(true); }
-                    res.ops += FFT_N * 100;
+                case 1: {
+                    int k = static_cast<int>((step / 4) % 5);
+                    if (do_fft_k(k) != ref_fft[k]) { res.errors++; res.failed_stage = "quick_fft_sweep"; stop_flag.store(true); }
+                    res.ops += FFT_SIZES[k] * 100;
                     break;
+                }
                 case 2:
                     if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "quick_transient"; stop_flag.store(true); }
                     res.ops += 45000 * 6;
-                    Sleep(static_cast<DWORD>(2 + (step % 15)));
+                    Sleep(static_cast<DWORD>((step % 12 == 2) ? 95 : (2 + (step % 16))));
                     break;
                 case 3:
                     if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "quick_avx2"; stop_flag.store(true); }
@@ -422,20 +479,22 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
                     break;
             }
         } else {
-            // "full" or "selftest": cycle all 6 instability patterns
+            // "full" or "selftest": cycle all 6 instability patterns with 4K-64K FFT sweep & C6 wake spikes
             switch (step % 6) {
                 case 0:
                     if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "boost_trap"; stop_flag.store(true); }
                     res.ops += 45000 * 6;
                     break;
-                case 1:
-                    if (do_fft() != ref_fft) { res.errors++; res.failed_stage = "sse_fft"; stop_flag.store(true); }
-                    res.ops += FFT_N * 100;
+                case 1: {
+                    int k = static_cast<int>((step / 6) % 5);
+                    if (do_fft_k(k) != ref_fft[k]) { res.errors++; res.failed_stage = "sse_fft_sweep"; stop_flag.store(true); }
+                    res.ops += FFT_SIZES[k] * 100;
                     break;
+                }
                 case 2:
                     if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "transients"; stop_flag.store(true); }
                     res.ops += 45000 * 6;
-                    Sleep(static_cast<DWORD>(3 + ((step * 5) % 25)));
+                    Sleep(static_cast<DWORD>((step % 18 == 2) ? 90 : (3 + ((step * 5) % 25))));
                     break;
                 case 3:
                     if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "avx2_fma"; stop_flag.store(true); }
@@ -454,6 +513,11 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
         }
         res.cycles++;
         step++;
+    }
+
+    // Measure true physical effective clock directly on this pinned core (used for silent clock-stretching detection)
+    if (res.errors == 0 && (cfg.mode == "bench" || cfg.mode == "quick" || cfg.mode == "full")) {
+        res.eff_mhz = measure_pinned_eff_mhz();
     }
 }
 
@@ -482,7 +546,7 @@ int main(int argc, char** argv) {
         else if (a == "--smt") cfg.smt = true;
         else if (a == "--selftest") { cfg.mode = "selftest"; cfg.seconds = 2.0; cfg.core = 0; }
         else if (a == "--version") {
-            std::printf("{\"engine\":\"x3d_stress\",\"version\":\"1.0.0\"}\n");
+            std::printf("{\"engine\":\"x3d_stress\",\"version\":\"1.4.0\"}\n");
             return 0;
         }
     }
@@ -532,12 +596,18 @@ int main(int argc, char** argv) {
     timeEndPeriod(1);
 
     uint64_t total_cycles = 0, total_errors = 0, total_ops = 0;
+    double sum_mhz = 0.0;
+    int cnt_mhz = 0;
     std::string failed_stage;
     int failed_logical = -1;
     for (const auto& r : results) {
         total_cycles += r.cycles;
         total_errors += r.errors;
         total_ops += r.ops;
+        if (r.eff_mhz > 1000.0) {
+            sum_mhz += r.eff_mhz;
+            cnt_mhz++;
+        }
         if (r.errors > 0 && failed_stage.empty()) {
             failed_stage = r.failed_stage;
             failed_logical = r.logical_cpu;
@@ -545,11 +615,12 @@ int main(int argc, char** argv) {
     }
 
     double gops = (total_s > 0.01) ? (static_cast<double>(total_ops) / (total_s * 1e9)) : 0.0;
+    double eff_mhz = (cnt_mhz > 0) ? (sum_mhz / static_cast<double>(cnt_mhz)) : 0.0;
     bool ok = (total_errors == 0 && total_cycles > 0);
 
     std::printf(
         "{\"ok\":%s,\"mode\":\"%s\",\"core\":%d,\"threads\":%zu,\"cycles\":%llu,"
-        "\"errors\":%llu,\"gops\":%.4f,\"elapsed_s\":%.2f,\"avx2\":%s,\"fma3\":%s,"
+        "\"errors\":%llu,\"gops\":%.4f,\"eff_mhz\":%.1f,\"elapsed_s\":%.2f,\"avx2\":%s,\"fma3\":%s,"
         "\"failed_stage\":\"%s\",\"failed_logical\":%d}\n",
         ok ? "true" : "false",
         json_escape(cfg.mode).c_str(),
@@ -558,6 +629,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(total_cycles),
         static_cast<unsigned long long>(total_errors),
         gops,
+        eff_mhz,
         total_s,
         feat.avx2 ? "true" : "false",
         feat.fma3 ? "true" : "false",

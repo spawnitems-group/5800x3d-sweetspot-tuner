@@ -13,8 +13,8 @@
 - **VirusTotal:** `<add VirusTotal link>`
 - **SHA-256:**
 ```text
-18e8e4de514ab08961e6430d5b795eb7f3b2be90a6869b476b95b8c64668d5ad  5800X3D_SweetSpot_Tuner.exe
-e2197d3526269b8f9b7e73a82c773b23b2e5544f805fd63b4063abad9e7702ac  x3d_smu_bridge.exe
-1d9c5ce781c8f9aee3c2ddbd9169c08769c486700bb1de26b4acb0e80c56fb96  x3d_stress.exe
-0a8933543fdfd3c3a76d30e99fe7b4d45553ab56c1a2dc7cb9513611d0ad68d8  5800X3D-SweetSpot-Tuner-v1.3.0-windows.zip
+20ac0928c6a0a8b99917dcb41b25b73e3e0b1415740bebc9756d3c95e0979d1d  5800X3D_SweetSpot_Tuner.exe
+46284adb081b41dfbbe56f9d51b7cc2f74fcbcf13e77d84184cf0e1e7656e137  x3d_smu_bridge.exe
+0eb5d21512cee10148f647f6c1426f4ebb982c94917670809533797dce165cb3  x3d_stress.exe
+895226abb4d5d196084e3a1c3569e664354146817cb6f008c262557e21dcff65  5800X3D-SweetSpot-Tuner-v1.3.0-windows.zip
 ```

@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 7 5800X3D Sweet-Spot Tuner"
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.4.1"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/5800x3d-sweetspot-tuner"
@@ -1446,7 +1446,7 @@ class X3DSweetSpotApp:
         self._update_start_hint()
 
     def _update_start_hint(self):
-        mins = {"rock_solid": "9–13", "balanced": "5–8", "aggressive": "3–6"}.get(self.preset, "6")
+        mins = {"rock_solid": "14–19", "balanced": "8–11", "aggressive": "5–7"}.get(self.preset, "9")
         self.start_hint.config(text=_("Estimated time: about {m} minutes. Leave the PC idle during tuning.").format(m=mins))
 
     def refresh_status(self):
@@ -1589,11 +1589,11 @@ class X3DSweetSpotApp:
             tag = "ok"
         elif "[ERROR]" in msg or "FAIL" in msg:
             tag = "err"
-        elif "[WARN]" in msg or "[HEAL]" in msg or "[SAFE]" in msg:
+        elif "[STRETCH]" in msg or "[WARN]" in msg or "[HEAL]" in msg or "[SAFE]" in msg:
             tag = "warn"
         elif "===" in msg:
             tag = "hdr"
-        elif "GOPS" in msg or "ΔVID" in msg:
+        elif "GOPS" in msg or "ΔVID" in msg or "[Prime95" in msg or "[y-cruncher" in msg:
             tag = "tele"
         self.log_text.config(state="normal")
         self.log_text.insert("end", msg + "\n", tag)

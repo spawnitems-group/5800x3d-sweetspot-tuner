@@ -23,8 +23,8 @@ Same clean philosophy and visual design system as the **RDNA 4 Sweet-Spot Tuner*
 | Workload | What it catches on Ryzen 7 5800X3D |
 |---|---|
 | **Boost Trap** | Light scalar/SSE FP64 chain keeping a single core pinned at max 4450 MHz boost — where Zen 3 CO fails first |
-| **Micro-Transients** | Rapid work/sleep cycles forcing sharp C6 idle → max-boost Vdroop transitions (desktop & game menu crashes) |
-| **SSE2 Radix-2 FFT** | Small 4K–16K L1-hot FP64 FFT (Prime95-style single-core max-boost math with bit-exact checksum verification) |
+| **Micro-Transients (C6 WHEA Killer)** | Alternates rapid micro-stutters and deep 90–165 ms CC6 power-gating sleeps immediately followed by 4450 MHz boost / FFT / AVX2 wake spikes |
+| **Variable 4K–64K SSE2 FFT Sweep** | Sweeps 5 deterministic Radix-2 FP64 FFT sizes (4 KB–64 KB, L1D → L2 hot) with bit-exact triple-reference verification |
 | **3D V-Cache Thrasher** | Full 96 MB stacked L3 stride & cache-line integrity check |
 | **AVX2 + FMA3 Vector** | Heavy vector dot-product & FMA chains exposing droop under wide execution |
 | **VRM Resonance Sweep** | 5–500 Hz load modulation sweep exciting power-delivery droop resonance |
@@ -33,18 +33,18 @@ Same clean philosophy and visual design system as the **RDNA 4 Sweet-Spot Tuner*
 
 ---
 
-## How the 5-Phase SmartEngine v3 Works (~5–9 min on Standard)
+## How the 5-Phase SmartEngine v4 Works (~8–11 min on Standard)
 
 1. **Hardware Verification & Thermal-Equalized Baseline:** Resets CO to `0`, verifies SMU V/F curve response (`CO 0` vs `CO -20`), runs optional Prime95 / y-cruncher sanity checks at CO `0`, and measures a clean 16-thread factory baseline (`GOPS`, true live `MHz`, `W`, `°C`).
-2. **Hardware CPPC & Silicon Quality Profiler:** Reads AMD's factory-fused CPPC core ranks and runs a per-core health & SVI2 Vcore scan, grading all 8 cores cleanly into **Gold / Silver / Bronze** in the live 8-Core Matrix (`C0`–`C7`).
-3. **CPPC-Guided Anchor Search & Continuous Curve Shaping:**
+2. **Hardware CPPC & Silicon Quality Profiler:** Reads AMD's factory-fused CPPC core ranks and runs a per-core health & SVI2 Vcore scan (with pinned `eff_mhz`), grading all 8 cores cleanly into **Gold / Silver / Bronze** in the live 8-Core Matrix (`C0`–`C7`).
+3. **Deep-Proven CPPC Curve Shaping & Automatic Clock-Stretching Guard:**
    * Probes **Anchor 1 (Best Gold)** directly at `-25 → -30` and **Anchor 2 (Weakest Bronze)** at `gold_edge + 10`, then interpolates all remaining 6 cores along AMD's CPPC silicon curve with exact 1-step bisection.
-   * **Continuous CPPC Curve Shaping:** If cores pass all the way to the `-30` hardware floor, safety margin is distributed smoothly along each core's real CPPC rank (e.g. Gold `-28`, Silver `-27..-24`, Bronze `-23..-22`) instead of a crude flat offset. If a core hits a real failure edge above `-30`, that exact measured wall is used directly.
-4. **Sweet-Spot Knee Power Optimizer (PPT / TDC / EDC):** Evaluates the 16-thread all-core efficiency curve with strict performance-loss guards so Eco never falls off a cliff:
-   * **Max Gaming:** `142 W / 95 A / 140 A` — turns undervolt headroom directly into higher sustained boost clocks.
-   * **Balanced:** Energy-delay optimum (`speed² / watt`, max **2.5 %** loss).
-   * **Quiet & cool:** Efficiency optimum (`speed / watt`, strict max **5 %** loss — lands right on the `75–85 W` Sweet-Spot knee for dramatically lower temperatures with virtually zero speed loss).
-5. **Risk-Weighted Multi-Pattern Hardening & Cold-Boost Soak:** All 8 cores pass C6 boost-transients + 16-thread all-core `full` soak + cold-boost transient check, while Prime95 SSE & y-cruncher focus deepest on Bronze & low-margin cores (or all 8 cores on **Safest**). Any error or **WHEA-Logger Event ID 18/19** APIC ID automatically backs off the exact failing core by `+2` and re-verifies.
+   * **Deep Edge Proof:** Proves lower-CPPC / Bronze cores directly at the edge with C6 Idle-to-Boost spikes + Prime95 SSE + y-cruncher, unlocking tighter verified reserves (`Standard`: Gold `-30`, Silver `-29..-27`, Bronze `-26..-25`!).
+   * **Automatic Clock-Stretching Guard:** Compares each core's pinned 1-cycle ALU `eff_mhz` & `GOPS` at edge vs. `edge + 6` — if deeper CO silently drops effective clock (> 45 MHz) or throughput (> 1.5 %), it backs off automatically to the true peak-clock point!
+4. **2-Stage Precision PPT + TDC / EDC Power Optimizer:**
+   * **Stage 4A (Coarse Knee):** Evaluates generous-headroom PPT points (`Max Gaming` also checks `142 / 120 / 105 / 95 W` because cooler `105–120 W` often boosts higher than thermally throttled `142 W`!).
+   * **Stage 4B (±5 W Fine Bracket + EDC Headroom):** Brackets `±5 W` around the winning knee and tests `+15 A EDC` headroom so single-/few-core gaming boosts stay unchoked at 4450 MHz.
+5. **Risk-Weighted Multi-Pattern Hardening & C6 Cold-Boost Soak:** All 8 cores pass the upgraded C6 Idle-to-Boost WHEA killer + 16-thread all-core `full` soak + cold-boost check (plus Prime95/y-cruncher on any unproven risk cores). Any error or **WHEA-Logger Event ID 18/19** APIC ID automatically backs off the exact failing core by `+2` and re-verifies.
 
 ---
 
