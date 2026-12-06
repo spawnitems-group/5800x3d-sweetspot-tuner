@@ -1,5 +1,24 @@
 # Changelog – Ryzen 7 5800X3D Sweet-Spot Tuner
 
+## v1.5.0 (2026-12-06)
+* **Persistenter Bridge-Daemon (`--daemon`) & Zero-Distortion Telemetry:**
+  * `x3d_smu_bridge.exe --daemon` lädt `PawnIOLib.dll` + `RyzenSMU.bin` nur noch **einmal** statt ~800× pro Durchlauf und cached PM-Table- und CO-Pfade (`< 2 ms` pro Poll).
+  * `measure_live_mhz()` wird im periodischen `--status-fast`-Polling nicht mehr ungepinnt ausgeführt – null Störung von Single-Core-4550-MHz-Boosts und 16T-Benchmarks.
+* **Native Win32 WHEA-Abfrage (`wevtapi.dll` statt PowerShell):**
+  * Millisekundengenaue UTC-Abfrage von `WHEA-Logger` Event ID 18/19 direkt in C++ (`< 3 ms`, null PowerShell-Cold-Starts).
+* **A–B–A Clock-Stretching Guard ohne Doppel-Strafe + Under-Load `eff_mhz`:**
+  * `x3d_stress.exe` (`v1.5.0`) misst `eff_mhz` jetzt direkt **während** heißer AVX2+FFT-Last (Median statt Post-Load-Idle).
+  * SmartEngine v5 bestätigt Stretching per **A–B–A-Prüfung** (keine False-Positives durch OS-Spikes) und trennt weiche Stretching-Wände (`+1..+2` Reserve) von echten Fehlerwänden (`+2..+5`) – holt auf betroffenen Kernen stabil +2 bis +3 CO zurück!
+* **Dynamic Core-Hopping C6 WHEA-Killer (`core_hop`) + y-cruncher `N63` + 6T-Gaming-EDC:**
+  * Neues `core_hop`-Pattern in Phase 5 & Stability Check lässt einen Boost-Thread mit `75–125 ms` CC6-Sleeps über alle 8 Kerne springen.
+  * y-cruncher erweitert um `N63` (3D-V-Cache & AVX2-Transitions); Phase 4C validiert `+15 A EDC` zusätzlich mit einem 6-Thread-Gaming-Burst.
+* **APIC-Nachbarkern-Heilung, volle SMT-Off-Kompatibilität & Bugfixes:**
+  * Idle-WHEA eines Nachbarkerns in Phase 3 heilt exakt den APIC-Nachbarkern statt den Testkern zu bestrafen.
+  * Dynamischer `smt_stride` (`1` ohne SMT, `2` mit SMT) in CPPC-Ranking, Prime95, y-cruncher, WHEA und `apply_sweetspot.ps1`.
+  * `apply_sweetspot.ps1` entfernt `boot_canary.lock` jetzt **vor** dem Self-Healing-Dialog und synchronisiert `tuner_state.json` + `BIOS_Manuelle_Werte.txt` automatisch; `run_check()` stellt vorherige Limits/CO sauber wieder her.
+* **UX & Funnel Polish:**
+  * Kontextueller 1-Klick-Button (**„Als Administrator neu starten“** / **„1-Klick-Setup (PawnIO)“**), Live-Idle-Kacheln direkt beim Start, monotone Echtzeit-ETA, aktualisierte UI-Texte in allen 10 Sprachen und Vorher→Nachher-Ergebniskarte inkl. Clock-Stretching-Guard-Hinweis.
+
 ## v1.4.1 (2026-12-06)
 * **100 % unsichtbare Hintergrund-Engines (kein Prime95- oder Konsolen-Popup):**
   * `prime95.exe` startet jetzt mit `StartMinimized=1 / HideIcon=1 / TrayIcon=0`, Win32 `SW_HIDE` (`STARTUPINFO`) und automatischer `EnumWindows`-Fensterunterdrückung – null Popups, null Taskleisten-Flackern, null Fokus-Klau während des gesamten Tuning-Durchlaufs!

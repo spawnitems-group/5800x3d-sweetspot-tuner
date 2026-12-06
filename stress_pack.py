@@ -80,20 +80,20 @@ def find_ycruncher(work_dir):
 
 
 def find_local_import_candidates(work_dir):
-    """Looks for already-downloaded Prime95 / y-cruncher copies in well-known local folders for 1-click import."""
+    """Looks for already-downloaded Prime95 / y-cruncher copies in standard sibling folders for 1-click import."""
     parent = os.path.dirname(os.path.abspath(work_dir))
     cands = {"prime95": None, "ycruncher": None}
     for p in (
-        os.path.join(parent, "08_CPU_CO_Tuner", "prime95", "prime95.exe"),
-        os.path.join(parent, "_Werkzeuge", "prime95", "prime95.exe"),
+        os.path.join(parent, "prime95", "prime95.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Prime95", "prime95.exe"),
     ):
         if os.path.isfile(p):
             cands["prime95"] = os.path.dirname(p)
             break
     for p in (
-        r"E:\HYDRA\APP PACK\y-cruncher\Binaries\19-ZN2-Kagari.exe",
-        r"E:\HYDRA\APP PACK\y-cruncher\y-cruncher.exe",
-        os.path.join(parent, "_Werkzeuge", "y-cruncher", "y-cruncher.exe"),
+        os.path.join(parent, "y-cruncher", "Binaries", "19-ZN2-Kagari.exe"),
+        os.path.join(parent, "y-cruncher", "y-cruncher.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "y-cruncher", "y-cruncher.exe"),
     ):
         if os.path.isfile(p):
             base = os.path.dirname(p)
@@ -537,15 +537,24 @@ def _hidden_startupinfo():
     return si
 
 
+def _detect_smt_stride():
+    """Returns 2 when SMT is active (>=16 logical CPUs on 5800X3D), or 1 when SMT is disabled in BIOS."""
+    n = os.cpu_count() or 16
+    return 2 if n >= 16 else 1
+
+
 # ---------------------------------------------------------------------------
-# Prime95 Runner (Single-Core SSE Small FFT 4-21K -> Max Boost 4450 MHz!)
+# Prime95 Runner (Single-Core SSE Small FFT 4-21K -> Max Boost 4550 MHz!)
 # ---------------------------------------------------------------------------
-def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft_max=21, log_cb=None):
+def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft_max=21, log_cb=None, smt_stride=None):
     """Runs Prime95 completely hidden (no popup, no taskbar flash) in single-core SSE torture mode pinned to
-    physical core_id (logical core_id*2). Streams live results.txt status into `log_cb` (Technical Details view)."""
+    physical core_id (SMT-on & SMT-off safe). Streams live results.txt status into `log_cb`."""
     exe = find_prime95(work_dir)
     if not exe:
         return {"ok": True, "skipped": True, "reason": "Prime95 not installed"}
+
+    stride = smt_stride if smt_stride in (1, 2) else _detect_smt_stride()
+    logical_cpu = core_id * stride
 
     pdir = os.path.dirname(exe)
     res_file = os.path.join(pdir, "results.txt")
@@ -601,7 +610,7 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
             startupinfo=_hidden_startupinfo(),
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        _set_proc_affinity(proc.pid, [core_id * 2])
+        _set_proc_affinity(proc.pid, [logical_cpu])
 
         # Rapidly suppress any initial GUI window Prime95 tries to show during startup
         for _ in range(10):
@@ -693,26 +702,28 @@ def run_prime95_core(work_dir, core_id, seconds, stop_event=None, fft_min=4, fft
 
 
 # ---------------------------------------------------------------------------
-# y-cruncher Runner (Zen 3 X3D BKT/BBP/SFTv4/VT3 bursts pinned to core*2)
+# y-cruncher Runner (Zen 3 X3D BKT/BBP/SFTv4/N63 bursts pinned to physical core)
 # ---------------------------------------------------------------------------
-def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4"), log_cb=None):
-    """Runs y-cruncher completely hidden pinned to physical core_id (logical core_id*2).
+def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT", "BBP", "SFTv4", "N63"), log_cb=None, smt_stride=None):
+    """Runs y-cruncher completely hidden pinned to physical core_id (SMT-on & SMT-off safe).
     Judges output STRICTLY after 'Allocating Memory' and streams live test results into `log_cb`."""
     exe = find_ycruncher(work_dir)
     if not exe:
         return {"ok": True, "skipped": True, "reason": "y-cruncher not installed"}
 
+    stride = smt_stride if smt_stride in (1, 2) else _detect_smt_stride()
+    logical_cpu = core_id * stride
     ydir = os.path.dirname(exe)
     cfg_path = os.path.join(work_dir, f"_yc_core{core_id}.cfg")
-    # Verified y-cruncher 0.8.7 array syntax (Tests : [ "BKT" "BBP" "SFTv4" ])
+    # Verified y-cruncher 0.8.7 array syntax (Tests : [ "BKT" "BBP" "SFTv4" "N63" ])
     test_items = "\n".join(f'            "{t}"' for t in tests)
-    per_test = max(4, int(seconds // max(1, len(tests))))
+    per_test = max(3, int(seconds // max(1, len(tests))))
     cfg_text = (
         '{\n'
         '    Action : "StressTest"\n'
         '    StressTest : {\n'
         '        AllocateLocally : "true"\n'
-        f'        LogicalCores : [{core_id * 2}]\n'
+        f'        LogicalCores : [{logical_cpu}]\n'
         '        TotalMemory : 536870912\n'
         f'        SecondsPerTest : {per_test}\n'
         f'        SecondsTotal : {int(seconds)}\n'
@@ -743,7 +754,7 @@ def run_ycruncher_core(work_dir, core_id, seconds, stop_event=None, tests=("BKT"
             startupinfo=_hidden_startupinfo(),
             creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        _set_proc_affinity(proc.pid, [core_id * 2])
+        _set_proc_affinity(proc.pid, [logical_cpu])
 
         timeout_s = seconds + 45
         seen_yc = set()

@@ -1,24 +1,23 @@
-"""SmartEngine v4 (v1.4.0) – Ryzen 7 5800X3D CPPC Curve Shaping, Clock-Stretching Guard & 2-Stage Power Optimizer.
+"""SmartEngine v5 (v1.5.0) – Ryzen 7 5800X3D CPPC Curve Shaping, A-B-A Clock-Stretching Guard,
+Core-Hopping WHEA Killer & 2-Stage Power/Gaming-EDC Optimizer.
 SpawnItems (MIT License) – Pure Python stdlib, 100% offline-simulatable (zero UI coupling).
 
-v4 State-of-the-Art Architecture:
-  1. Works 100% standalone with built-in C++ x3d_stress.exe (variable 4K-64K FFT sweep, C6 Idle-to-Boost WHEA killer,
-     per-core 1-cycle ALU eff_mhz sensor) + optional 1-click Prime95 SSE & y-cruncher.
+v5 State-of-the-Art Architecture:
+  1. Works 100% standalone with built-in C++ x3d_stress.exe (variable 4K-64K FFT sweep, C6 Idle-to-Boost &
+     dynamic Core-Hopping WHEA killers, interleaved under-load eff_mhz sensor) + optional silent Prime95 & y-cruncher.
   2. Hardware-Fused AMD CPPC Silicon Profiler (Phase 2): reads AMD's factory-fused Preferred Core ranking
-     (`GetSystemCpuSetInformation` SchedulingClass — immune to Core 0 OS jitter, matches AMD/Hydra 1:1) and grades
-     all 8 cores into Gold / Silver / Bronze while recording CO 0 baseline GOPS, SVI2 Vcore, eff_mhz, and temp.
-  3. Deep-Proven CPPC Anchor Search + Automatic Clock-Stretching Detection (Phase 3):
+     (`GetSystemCpuSetInformation` CoreIndex/SchedulingClass — SMT-on & SMT-off safe, immune to Core 0 OS jitter).
+  3. Deep-Proven CPPC Anchor Search + A-B-A Clock-Stretching Guard (Phase 3):
        - Anchor 1 (Gold) jumps to -25 -> -30; Anchor 2 (Bronze) starts at gold_edge + 10; rest interpolate via CPPC.
-       - Automatic Clock-Stretching Guard compares each core's pinned eff_mhz & GOPS at edge vs. edge+6: if going
-         more negative silently drops effective clock/throughput, it steps back automatically to the peak-clock edge!
-       - Targeted Prime95 SSE + y-cruncher + C6 Idle-to-Boost edge verification proves weak cores directly at the edge,
-         unlocking tighter verified Continuous CPPC Curve Shaping (Standard: Gold -30 .. Bronze -25 instead of -28..-22!).
-  4. 2-Stage Precision PPT + TDC / EDC Sweet-Spot Optimizer (Phase 4):
-       - Stage 4A finds the coarse PPT knee with generous TDC/EDC headroom (even Max Gaming tests 142/120/105/95 W so
-         thermally-limited chips can boost HIGHER than 142 W!).
-       - Stage 4B brackets ±5 W around the knee + sweeps independent EDC headroom for unchoked 4450 MHz gaming boosts.
-  5. Risk-Weighted Multi-Pattern Hardening & C6 Cold-Boost Soak (Phase 5) with per-core WHEA 18/19 self-healing.
-  6. Atomic crash-guard (`cpu_profile.json` with fsync + os.replace) & thermal safety cap (88 °C).
+       - A-B-A Clock-Stretching Guard confirms any effective-clock/GOPS drop before backing off (zero false positives)
+         and separates soft stretch walls from hard error walls (no double safety-margin penalty!).
+       - APIC-aware neighbor WHEA attribution heals the exact idle neighbor core instead of falsely blaming the test core.
+  4. 2-Stage Precision PPT + TDC / Gaming-EDC Optimizer (Phase 4):
+       - Stage 4A finds the coarse PPT knee; Stage 4B brackets ±5 W; Stage 4C validates +15 A EDC headroom using
+         a 6-thread gaming boost burst for unchoked 1%-low frame times at the same heat envelope.
+  5. Risk-Weighted Hardening (Phase 5): per-core C6 transients + 16T all-core full + dynamic Core-Hopping C6 soak
+     + cold-boost soak with exact APIC per-core self-healing.
+  6. Monotonic dynamic ETA, atomic crash-guard (`cpu_profile.json` fsync + os.replace) & thermal safety cap (88 °C).
 """
 import datetime
 import json
@@ -53,7 +52,8 @@ PRESET_CFG = {
         "p95_hard_s": 20,
         "yc_hard_s": 16,
         "hard_all_s": 55,
-        "cold_soak_s": 28,
+        "core_hop_s": 24,
+        "cold_soak_s": 24,
         "hard_rounds": 2,
         "external_core_mode": "all",
     },
@@ -77,7 +77,8 @@ PRESET_CFG = {
         "p95_hard_s": 14,
         "yc_hard_s": 11,
         "hard_all_s": 40,
-        "cold_soak_s": 22,
+        "core_hop_s": 18,
+        "cold_soak_s": 18,
         "hard_rounds": 1,
         "external_core_mode": "risk",
     },
@@ -101,7 +102,8 @@ PRESET_CFG = {
         "p95_hard_s": 10,
         "yc_hard_s": 9,
         "hard_all_s": 25,
-        "cold_soak_s": 15,
+        "core_hop_s": 12,
+        "cold_soak_s": 12,
         "hard_rounds": 1,
         "external_core_mode": "anchors",
     },
@@ -204,6 +206,10 @@ class SmartEngine:
         self.use_ycruncher = bool(use_ycruncher)
         self.weak_first = bool(weak_first)
         self.profile = load_profile(work_dir)
+        self.stretch_guards = []
+        self._t_run_start = None
+        self._last_rem_s = None
+        self._est_total_s = self._estimate_total_seconds()
         self.core_states = [
             {"id": c, "tier": "?", "delta_vid_mv": 0.0, "vid_mv": 0.0, "mhz": 0, "co": 0,
              "edge": None, "status": "idle"}
@@ -211,6 +217,17 @@ class SmartEngine:
         ]
 
     # ------------------------------------------------------------------ helpers
+    def _estimate_total_seconds(self):
+        base_map = {"rock_solid": 960.0, "balanced": 560.0, "aggressive": 340.0}
+        tot = base_map.get(self.preset, 560.0)
+        if not self.use_prime95:
+            tot -= 75.0
+        if not self.use_ycruncher:
+            tot -= 65.0
+        if self.power_mode != "auto":
+            tot -= 40.0
+        return max(120.0, tot)
+
     def _stopped(self):
         ev = getattr(self.hw, "stop_event", None)
         return bool(ev and ev.is_set())
@@ -225,10 +242,30 @@ class SmartEngine:
         if cb:
             cb(dict(st))
 
-    def _progress(self, frac, stage, rem_s=0):
+    def _progress(self, frac, stage, rem_s=None):
+        f = max(0.0, min(1.0, float(frac)))
+        if f >= 0.999:
+            est_rem = 0
+        else:
+            now = time.monotonic()
+            if self._t_run_start is None:
+                self._t_run_start = now
+            elapsed = max(0.0, now - self._t_run_start)
+            prior_rem = self._est_total_s * (1.0 - f)
+            if f >= 0.12 and elapsed >= 15.0:
+                pace_rem = (elapsed / f) * (1.0 - f)
+                w = min(0.75, f)
+                est_rem = (1.0 - w) * prior_rem + w * pace_rem
+            else:
+                est_rem = prior_rem
+            # Smooth monotonic countdown (never jumps wildly upwards mid-run)
+            if self._last_rem_s is not None:
+                est_rem = min(self._last_rem_s, est_rem) if est_rem > self._last_rem_s else est_rem
+            est_rem = max(0, int(round(est_rem)))
+        self._last_rem_s = est_rem
         cb = getattr(self.hw, "progress", None)
         if cb:
-            cb(max(0.0, min(1.0, frac)), stage, max(0, int(rem_s)))
+            cb(f, stage, est_rem)
 
     def _set_probe(self, core_id, co_val, phase):
         self.profile["probe"] = {
@@ -360,25 +397,33 @@ class SmartEngine:
             raise RuntimeError(f"CO reset readback mismatch: expected all 0, got {rb}")
         self._log("[OK] SMU reset & Curve Optimizer control verified (all cores = 0).")
 
-        # V/F Effect Check on Core 0 under heavy single-core AVX2 load (CO 0 vs CO -20 -> clear -35..-65 mV drop!)
-        self._log("[CHECK] Verifying SMU V/F curve response on Core 0 (CO 0 vs CO -20, AVX2 load) ...")
+        # V/F Effect Check on Core 0 under heavy single-core AVX2 load (safe CO -15 respecting crash_ceilings & probe guard!)
+        c0_ceil = self.profile.get("crash_ceilings", {}).get("0")
+        vf_co = max(self.co_floor, -15)
+        if isinstance(c0_ceil, int):
+            vf_co = max(vf_co, min(-5, c0_ceil))
+        self._log(f"[CHECK] Verifying SMU V/F curve response on Core 0 (CO 0 vs CO {vf_co}, AVX2 load) ...")
         v0_samples = []
         r0 = self.hw.run_stress(mode="avx2_fma", core=0, seconds=3.5, sample_cb=lambda s: v0_samples.append(s))
         if not r0.get("ok"):
             raise RuntimeError(f"Factory self-check failed at CO 0 on Core 0: {r0}")
 
-        self.hw.apply_co_all([-20, 0, 0, 0, 0, 0, 0, 0])
-        v20_samples = []
-        self.hw.run_stress(mode="avx2_fma", core=0, seconds=3.5, sample_cb=lambda s: v20_samples.append(s))
-        self.hw.reset()
+        self._set_probe(0, vf_co, "vf_check")
+        try:
+            self.hw.apply_co_all([vf_co, 0, 0, 0, 0, 0, 0, 0])
+            v20_samples = []
+            self.hw.run_stress(mode="avx2_fma", core=0, seconds=3.5, sample_cb=lambda s: v20_samples.append(s))
+        finally:
+            self.hw.reset()
+            self._clear_probe()
 
         v0 = self._avg_single_core_vcore(v0_samples)
         v20 = self._avg_single_core_vcore(v20_samples)
         if v0 > 0 and v20 > 0:
             dv_mv = (v0 - v20) * 1000.0
-            self._log(f"[OK] V/F Effect Check: Core 0 CO 0 = {v0:.4f} V -> CO -20 = {v20:.4f} V (ΔV = -{dv_mv:.1f} mV).")
-            if dv_mv < 8.0:
-                self._log("[WARN] Small voltage delta (<8 mV). Check if BIOS Kombo Strike or another tool overrides CO.")
+            self._log(f"[OK] V/F Effect Check: Core 0 CO 0 = {v0:.4f} V -> CO {vf_co} = {v20:.4f} V (ΔV = -{dv_mv:.1f} mV).")
+            if dv_mv < 6.0:
+                self._log("[WARN] Small voltage delta (<6 mV). Check if BIOS Kombo Strike or another tool overrides CO.")
 
         # Quick sanity check for optional external engines at CO 0 so a tool error never sabotages tuning!
         if self.use_ycruncher:
@@ -418,12 +463,13 @@ class SmartEngine:
 
     def _summarize_bench(self, res, samples):
         gops = float(res.get("gops") or 0.0)
+        eff_mhz = float(res.get("eff_mhz") or 0.0)
         pw = [float(s["pkg_power_w"]) for s in samples if s.get("pkg_power_w", 0) > 5]
         td = [float(s["tdie_c"]) for s in samples if s.get("tdie_c", 0) > 15]
         mh = [float(s["max_mhz"]) for s in samples if s.get("max_mhz", 0) > 500]
         avg_w = statistics.mean(pw) if pw else 95.0
         max_t = max(td) if td else 72.0
-        avg_mhz = statistics.mean(mh) if mh else 4200.0
+        avg_mhz = eff_mhz if 1500.0 < eff_mhz <= 4650.0 else (statistics.mean(mh) if mh else 4200.0)
         return {
             "gops": round(gops, 3),
             "pkg_power_w": round(avg_w, 1),
@@ -610,11 +656,11 @@ class SmartEngine:
         return max(floor_c, min(-5, closest["edge"]))
 
     def _guard_clock_stretching(self, c, confirmed, final_co):
-        """Detects silent Zen 3 clock stretching on core `c` by comparing pinned single-core GOPS & eff_mhz
-        at `confirmed` vs. a 6-step safer reference (`confirmed + 6`). If deeper CO silently regresses effective
-        clock (> 45 MHz) or throughput (> 1.5%), automatically steps back +2 until peak effective clock is restored!"""
+        """A-B-A Clock-Stretching Guard on core `c`: compares under-load pinned GOPS & eff_mhz at `confirmed`
+        vs. a 6-step safer reference (`confirmed + 6`). Confirms any detected stretch hit once (A-B-A) so
+        transient OS jitter never causes a false backoff! Returns `(best_co, stretch_delta_mhz)`."""
         if confirmed > -10:
-            return confirmed
+            return confirmed, 0.0
 
         def measure_co(val):
             vec = list(final_co)
@@ -626,9 +672,10 @@ class SmartEngine:
             return float(r.get("gops") or 0.0), float(r.get("eff_mhz") or 0.0)
 
         cur = confirmed
+        max_mhz_saved = 0.0
         for _step in range(3):
             if self._stopped():
-                return None
+                return None, 0.0
             ref_co = min(0, cur + 6)
             if ref_co == cur:
                 break
@@ -643,9 +690,24 @@ class SmartEngine:
             gops_drop_pct = (g_ref - g_edge) / g_ref * 100.0
             mhz_drop = (m_ref - m_edge) if (m_edge > 1000.0 and m_ref > 1000.0) else 0.0
             if gops_drop_pct > 1.5 or mhz_drop > 45.0:
+                # A-B-A confirmation pass to rule out single-sample Windows OS jitter
+                g_re, m_re = measure_co(cur)
+                if g_re is not None and g_re > 0.0:
+                    re_drop_pct = (g_ref - g_re) / g_ref * 100.0
+                    re_mhz_drop = (m_ref - m_re) if (m_re > 1000.0 and m_ref > 1000.0) else 0.0
+                    if re_drop_pct <= 1.5 and re_mhz_drop <= 45.0:
+                        self._log(
+                            f"   Core {c} @ CO {cur:3d}: A-B-A check cleared transient jitter "
+                            f"({m_re:.0f} MHz, {g_re:.2f} vs {g_ref:.2f} GOPS @ CO {ref_co})"
+                        )
+                        break
+                    g_edge, m_edge = g_re, m_re
+                    gops_drop_pct, mhz_drop = re_drop_pct, re_mhz_drop
+
                 nxt = min(0, cur + 2)
+                max_mhz_saved = max(max_mhz_saved, max(0.0, mhz_drop))
                 self._log(
-                    f"   [STRETCH] Core {c} @ CO {cur:3d}: clock stretching detected "
+                    f"   [STRETCH] Core {c} @ CO {cur:3d}: confirmed clock stretching (A-B-A) "
                     f"({g_edge:.2f} vs {g_ref:.2f} GOPS [{-gops_drop_pct:+.1f}%], "
                     f"{m_edge:.0f} vs {m_ref:.0f} MHz) -> backing off to CO {nxt}"
                 )
@@ -657,7 +719,14 @@ class SmartEngine:
                     f"({clk_str}{g_edge:.2f} vs {g_ref:.2f} GOPS @ CO {ref_co})"
                 )
                 break
-        return cur
+        if cur > confirmed:
+            self.stretch_guards.append({
+                "core": c,
+                "from_co": confirmed,
+                "to_co": cur,
+                "mhz_delta": int(round(max_mhz_saved)),
+            })
+        return cur, max_mhz_saved
 
     def _should_deep_prove_edge(self, c, info, ranked):
         mode = self.cfg.get("edge_ext_mode", "weak")
@@ -669,28 +738,50 @@ class SmartEngine:
         by_weak = sorted(ranked, key=lambda x: (-x.get("weakness", 0.0), x["id"]))
         return c in {x["id"] for x in by_weak[:4]}
 
+    def _heal_neighbor_whea(self, testing_core, res, final_co):
+        """If an idle already-tuned neighbor core throws a WHEA 18/19 during another core's test,
+        heal that exact APIC neighbor core (+2) instead of falsely penalizing `testing_core`!"""
+        whea = res.get("whea") or []
+        if not whea:
+            return False
+        wc = whea[0].get("core", -1)
+        if isinstance(wc, int) and 0 <= wc < NUM_CORES and wc != testing_core and final_co[wc] < 0:
+            old = final_co[wc]
+            final_co[wc] = min(0, old + 2)
+            self._emit_core(wc, co=final_co[wc], status="adjusted")
+            self._log(
+                f"   [HEAL] Idle neighbor Core {wc} threw {whea[0].get('summary', 'WHEA')} during Core {testing_core} test -> "
+                f"healing Core {wc}: {old} -> {final_co[wc]} (retrying Core {testing_core})"
+            )
+            return True
+        return False
+
     def _search_single_core(self, c, info, final_co, floor_c, start_co, deep_prove=False):
-        """Fast smart bracket + exact 1-step bisection + deep edge verification + clock-stretching guard."""
+        """Fast smart bracket + exact 1-step bisection + deep edge verification + A-B-A clock-stretching guard."""
         def build_vec(val):
             v = list(final_co)
             v[c] = val
             return v
 
         def probe(val, stage_name, dur):
-            vec = build_vec(val)
-            self._apply_co_vec(vec)
-            self._emit_core(c, co=val, status="bisect" if "bisect" in stage_name else "testing")
-            r = self._test_core_step(c, vec, mode="quick", seconds=dur, run_externals=False)
-            if r.get("aborted"):
-                return None, r
-            self._log(f"   Core {c} @ CO {val:3d}: {'PASS' if r['ok'] else 'FAIL'} ({stage_name}"
-                      + (f": {r['reason']})" if not r["ok"] else ")"))
-            return r["ok"], r
+            for _nb_retry in range(2):
+                vec = build_vec(val)
+                self._apply_co_vec(vec)
+                self._emit_core(c, co=val, status="bisect" if "bisect" in stage_name else "testing")
+                r = self._test_core_step(c, vec, mode="quick", seconds=dur, run_externals=False)
+                if r.get("aborted"):
+                    return None, r
+                if not r["ok"] and self._heal_neighbor_whea(c, r, final_co):
+                    continue
+                self._log(f"   Core {c} @ CO {val:3d}: {'PASS' if r['ok'] else 'FAIL'} ({stage_name}"
+                          + (f": {r['reason']})" if not r["ok"] else ")"))
+                return r["ok"], r
+            return False, {"ok": False, "reason": "Repeated neighbor WHEA"}
 
         # Step 1: Test smart predicted starting offset
         ok, _ = probe(start_co, "smart-start", self.cfg["probe_s"])
         if ok is None:
-            return None, False
+            return None, False, False
 
         good = 0
         bad = None
@@ -702,7 +793,7 @@ class SmartEngine:
                 nxt = max(floor_c, cur - 5)
                 ok2, _ = probe(nxt, "extend", self.cfg["probe_s"])
                 if ok2 is None:
-                    return None, False
+                    return None, False, False
                 if ok2:
                     good = nxt
                     cur = nxt
@@ -718,7 +809,7 @@ class SmartEngine:
                     break
                 ok2, _ = probe(cur, "bracket-up", self.cfg["probe_s"])
                 if ok2 is None:
-                    return None, False
+                    return None, False, False
                 if ok2:
                     good = cur
                     break
@@ -733,7 +824,7 @@ class SmartEngine:
                     break
                 okm, _ = probe(mid, "bisect", self.cfg["bisect_s"])
                 if okm is None:
-                    return None, False
+                    return None, False, False
                 if okm:
                     good = mid
                 else:
@@ -749,7 +840,9 @@ class SmartEngine:
             self._emit_core(c, co=confirmed, status="confirm")
             r = self._test_core_step(c, vec, mode="full", seconds=confirm_dur, run_externals=False)
             if r.get("aborted"):
-                return None, False
+                return None, False, False
+            if not r["ok"] and self._heal_neighbor_whea(c, r, final_co):
+                continue
             if r["ok"]:
                 # C6 Idle-to-Boost WHEA Killer (+ Prime95 SSE & y-cruncher when deep_prove is enabled!)
                 r_c6 = self._test_core_step(
@@ -758,7 +851,9 @@ class SmartEngine:
                     p95_s=self.cfg["edge_p95_s"], yc_s=self.cfg["edge_yc_s"],
                 )
                 if r_c6.get("aborted"):
-                    return None, False
+                    return None, False, False
+                if not r_c6["ok"] and self._heal_neighbor_whea(c, r_c6, final_co):
+                    continue
                 if r_c6["ok"]:
                     ext_proven = bool(deep_prove and (self.use_prime95 or self.use_ycruncher))
                     proof_tag = "6 patterns + C6 + Prime95/y-cruncher" if ext_proven else "6 patterns + C6 transients"
@@ -771,25 +866,33 @@ class SmartEngine:
             if confirmed == 0:
                 break
 
-        # Step 4: Automatic Clock-Stretching Guard (prevents silent effective-clock regression!)
-        confirmed = self._guard_clock_stretching(c, confirmed, final_co)
+        # Step 4: A-B-A Clock-Stretching Guard (prevents silent effective-clock regression without false positives!)
+        pre_stretch = confirmed
+        confirmed, _mhz_saved = self._guard_clock_stretching(c, confirmed, final_co)
         if confirmed is None:
-            return None, False
+            return None, False, False
+        stretch_only = (pre_stretch <= floor_c and confirmed > floor_c)
 
-        return confirmed, ext_proven
+        return confirmed, ext_proven, stretch_only
 
-    def _compute_safe_co(self, confirmed, floor_c, info):
+    def _compute_safe_co(self, confirmed, floor_c, info, stretch_only=False):
         """Computes final per-core CO using Deep-Proven Continuous CPPC Curve Shaping:
-        - If core passed all the way to hardware floor (-30) with zero clock stretching, distribute safety reserve
-          tightly along AMD's CPPC silicon rank (e.g. Standard: Gold -30, Silver -29..-27, Bronze -26..-25).
-        - If core hit a real measured wall above -30 (error, WHEA, or clock stretching), add clean preset + tier margin."""
+        - Floor clean (-30, 0 stretch): tight CPPC curve shaping (e.g. Standard: Gold -30 .. Bronze -25).
+        - Stretch-only wall (0 errors at -30, backed off solely for peak eff_mhz): gentle stretch margin (+1..+2)
+          clamped so it never exceeds the CPPC curve — avoids double-penalizing an error-free core!
+        - Hard error/WHEA wall above -30: full preset + tier safety reserve."""
+        w = float(info.get("weakness", 0.0))
+        cppc_floor_co = min(0, floor_c + self.cfg["floor_base_reserve"] + int(round(w * self.cfg["floor_cppc_spread"])))
         if confirmed <= floor_c:
-            w = float(info.get("weakness", 0.0))
-            reserve = self.cfg["floor_base_reserve"] + int(round(w * self.cfg["floor_cppc_spread"]))
-        else:
-            extra = (self.cfg["bronze_extra_reserve"] if info["tier"] == "Bronze"
-                     else self.cfg["silver_extra_reserve"] if info["tier"] == "Silver" else 0)
-            reserve = self.cfg["reserve"] + extra
+            reserve = cppc_floor_co - confirmed
+            return cppc_floor_co, reserve
+        if stretch_only:
+            soft_margin = 2 if self.preset == "rock_solid" else 1
+            safe_val = min(0, max(cppc_floor_co, confirmed + soft_margin))
+            return safe_val, safe_val - confirmed
+        extra = (self.cfg["bronze_extra_reserve"] if info["tier"] == "Bronze"
+                 else self.cfg["silver_extra_reserve"] if info["tier"] == "Silver" else 0)
+        reserve = self.cfg["reserve"] + extra
         return min(0, confirmed + reserve), reserve
 
     def _phase_per_core_search(self, ranked):
@@ -831,11 +934,13 @@ class SmartEngine:
             )
             self._progress(0.24 + 0.44 * (idx / NUM_CORES), "undervolt", int((NUM_CORES - idx) * 22))
 
-            confirmed, ext_ok = self._search_single_core(c, info, final_co, floor_c, start_co, deep_prove=deep_prove)
+            confirmed, ext_ok, stretch_only = self._search_single_core(
+                c, info, final_co, floor_c, start_co, deep_prove=deep_prove
+            )
             if confirmed is None:
                 return None, None, set()
 
-            safe_val, reserve_used = self._compute_safe_co(confirmed, floor_c, info)
+            safe_val, reserve_used = self._compute_safe_co(confirmed, floor_c, info, stretch_only=stretch_only)
             final_co[c] = safe_val
             edges[str(c)] = confirmed
             solved.append({"id": c, "weakness": info["weakness"], "edge": confirmed})
@@ -843,9 +948,10 @@ class SmartEngine:
                 edge_ext_proven.add(c)
 
             self._emit_core(c, co=safe_val, edge=confirmed, status="done")
+            tag = "stretch-guard reserve" if stretch_only else "CPPC-shaped reserve"
             self._log(
                 f"[OK] Core {c} [{info['tier']}]: edge = {confirmed} -> final CO = {safe_val} "
-                f"(CPPC-shaped reserve +{reserve_used})"
+                f"({tag} +{reserve_used})"
             )
 
         self.profile["last_edges"] = edges
@@ -940,22 +1046,37 @@ class SmartEngine:
         best = self._pick_best_power(points)
         wp, wt, we = best["limits"]
 
-        # Stage 4C: Independent EDC headroom check (gives 1T/gaming boost spikes extra current headroom without extra heat!)
+        # Stage 4C: Independent Gaming EDC headroom check (6-thread boost burst + 16T verification -> unchoked gaming 1% lows!)
         edc_cand = (wp, min(95, wt + 4), min(140, we + 15))
         if edc_cand not in seen and edc_cand[2] > we:
             if not self._stopped():
                 self._progress(0.79, "power", 75)
                 self.hw.cooldown(target_c=72.0, max_s=3)
+                # Compare 6-thread gaming burst at base limits vs +15 A EDC when supported
+                g6_base = g6_edc = 0.0
+                try:
+                    self.hw.set_limits(wp, wt, we)
+                    r6_base = self.hw.run_stress(mode="bench", core=-1, seconds=3.0, threads=6)
+                    g6_base = float(r6_base.get("gops") or 0.0) if r6_base.get("ok") else 0.0
+                    self.hw.set_limits(*edc_cand)
+                    r6_edc = self.hw.run_stress(mode="bench", core=-1, seconds=3.0, threads=6)
+                    g6_edc = float(r6_edc.get("gops") or 0.0) if r6_edc.get("ok") else 0.0
+                except TypeError:
+                    pass
                 m_edc = self._measure_power_point(edc_cand, tag="[EDC+15A] ")
                 if m_edc:
-                    # Adopt higher EDC if throughput improves OR matches within 0.3% without adding heat/power
-                    if (m_edc["gops"] >= best["gops"] * 1.003) or (
+                    gaming_gain = (g6_base > 0 and g6_edc >= g6_base * 1.004)
+                    # Adopt higher EDC if 6T gaming or 16T throughput improves OR matches within 0.3% without adding heat/power
+                    if gaming_gain or (m_edc["gops"] >= best["gops"] * 1.003) or (
                         m_edc["gops"] >= best["gops"] * 0.997
                         and m_edc["pkg_power_w"] <= best["pkg_power_w"] + 1.5
                         and m_edc["tdie_c"] <= best["tdie_c"] + 1.0
                     ):
                         best = m_edc
-                        self._log(f"   [OK] Extra EDC headroom adopted ({edc_cand[0]} W / {edc_cand[1]} A / {edc_cand[2]} A).")
+                        g_note = f" (6T gaming {g6_base:.1f} -> {g6_edc:.1f} GOPS)" if gaming_gain else ""
+                        self._log(
+                            f"   [OK] Extra EDC headroom adopted ({edc_cand[0]} W / {edc_cand[1]} A / {edc_cand[2]} A){g_note}."
+                        )
 
         chosen = best["limits"]
         self.hw.set_limits(*chosen)
@@ -1034,8 +1155,11 @@ class SmartEngine:
                     self._emit_core(c, status="done", co=co[c])
 
                 # 2. All-core multi-pattern soak (3D V-Cache + AVX2 + Resonance + Transients)
+                stride = getattr(self.hw, "smt_stride", 2)
+                if stride not in (1, 2):
+                    stride = 2
                 if failed_core is None:
-                    self._progress(0.91, "hardening", 25)
+                    self._progress(0.90, "hardening", 30)
                     t_all = time.time()
                     self._set_probe(-1, min(co), "hardening_all")
                     try:
@@ -1047,15 +1171,36 @@ class SmartEngine:
                     whea = self.hw.check_whea_since(t_all)
                     if not r_all.get("ok"):
                         fl = r_all.get("failed_logical", -1)
-                        failed_core = (fl // 2) if isinstance(fl, int) and 0 <= fl < 16 else -1
+                        failed_core = (fl // stride) if isinstance(fl, int) and 0 <= fl < NUM_CORES * stride else -1
                         fail_reason = f"all-core soak ({r_all.get('failed_stage') or r_all.get('reason')})"
                     elif whea:
                         failed_core = whea[0].get("core", -1)
                         fail_reason = f"WHEA during all-core soak ({whea[0].get('summary', 'ID 18/19')})"
 
-                # 3. Cold-boost transient soak
+                # 3. Dynamic Core-Hopping C6 WHEA killer (1 boost thread migrating across all 8 cores with CC6 sleeps)
                 if failed_core is None:
-                    self._progress(0.95, "hardening", 12)
+                    self._progress(0.93, "hardening", 20)
+                    self._log("[HARDEN] Dynamic Core-Hopping C6 boost-migration check (all 8 cores) ...")
+                    t_hop = time.time()
+                    self._set_probe(-1, min(co), "hardening_core_hop")
+                    try:
+                        r_hop = self.hw.run_stress(mode="core_hop", core=-1, seconds=self.cfg["core_hop_s"])
+                    finally:
+                        self._clear_probe()
+                    if self._stopped():
+                        return None, False
+                    whea = self.hw.check_whea_since(t_hop)
+                    if not r_hop.get("ok"):
+                        fl = r_hop.get("failed_logical", -1)
+                        failed_core = (fl // stride) if isinstance(fl, int) and 0 <= fl < NUM_CORES * stride else -1
+                        fail_reason = f"core-hopping ({r_hop.get('failed_stage') or r_hop.get('reason')})"
+                    elif whea:
+                        failed_core = whea[0].get("core", -1)
+                        fail_reason = f"WHEA during core-hopping ({whea[0].get('summary', 'ID 18/19')})"
+
+                # 4. Cold-boost transient soak
+                if failed_core is None:
+                    self._progress(0.96, "hardening", 10)
                     self._log("[HARDEN] Cold-boost idle-to-max-boost transient check ...")
                     self.hw.cooldown(target_c=60.0, max_s=6)
                     t_cb = time.time()
@@ -1065,7 +1210,7 @@ class SmartEngine:
                     whea = self.hw.check_whea_since(t_cb)
                     if not r_cb.get("ok"):
                         fl = r_cb.get("failed_logical", -1)
-                        failed_core = (fl // 2) if isinstance(fl, int) and 0 <= fl < 16 else -1
+                        failed_core = (fl // stride) if isinstance(fl, int) and 0 <= fl < NUM_CORES * stride else -1
                         fail_reason = f"cold-boost ({r_cb.get('failed_stage') or r_cb.get('reason')})"
                     elif whea:
                         failed_core = whea[0].get("core", -1)
@@ -1156,6 +1301,7 @@ class SmartEngine:
             "goal": self.goal,
             "co": final_co,
             "edges": edges,
+            "stretch_guards": list(self.stretch_guards),
             "limits": {"ppt_w": limits[0], "tdc_a": limits[1], "edc_a": limits[2]},
             "weak_cores": ranked,
             "baseline": base,

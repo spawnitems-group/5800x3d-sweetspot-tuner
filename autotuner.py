@@ -1,5 +1,7 @@
-"""Hardware controller, WHEA Event Log parser, BIOS table exporter, and Windows logon/resume
-auto-apply manager (with 15s crash canary + per-core WHEA self-healing) for Ryzen 7 5800X3D Sweet-Spot Tuner."""
+"""Hardware controller, persistent BridgeDaemon, native Win32 WHEA parser, BIOS table exporter, and
+Windows logon/resume auto-apply manager (with Crash Canary + per-core WHEA self-healing + state sync)
+for Ryzen 7 5800X3D Sweet-Spot Tuner."""
+import atexit
 import ctypes
 import datetime
 import json
@@ -59,11 +61,109 @@ def detect_cpu_info():
     return run_bridge(["--info"], timeout=8)
 
 
-def query_whea_since(epoch_ts):
+class BridgeDaemon:
+    """Persistent x3d_smu_bridge.exe --daemon client: loads PawnIO + RyzenSMU.bin ONCE and executes
+    SMU commands, fast PM-table polls (<2 ms) and native Win32 WHEA queries (<3 ms) with zero process churn."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._ready = False
+
+    def _start_unlocked(self):
+        self._close_unlocked()
+        if not os.path.isfile(BRIDGE_EXE):
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                [BRIDGE_EXE, "--daemon"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            line = self._proc.stdout.readline() if self._proc.stdout else ""
+            if line and line.strip().startswith("{"):
+                resp = json.loads(line.strip())
+                if resp.get("ok") and resp.get("daemon"):
+                    self._ready = True
+                    return True
+        except Exception:
+            pass
+        self._close_unlocked()
+        return False
+
+    def _close_unlocked(self):
+        p = self._proc
+        self._proc = None
+        self._ready = False
+        if p is not None:
+            try:
+                if p.poll() is None and p.stdin:
+                    p.stdin.write("quit\n")
+                    p.stdin.flush()
+                    p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def close(self):
+        with self._lock:
+            self._close_unlocked()
+
+    def request(self, cmd_line, fallback_args=None):
+        """Sends a command line to the persistent daemon; auto-restarts once on pipe EOF, else falls back."""
+        with self._lock:
+            for _attempt in range(2):
+                if not self._ready or self._proc is None or self._proc.poll() is not None:
+                    if not self._start_unlocked():
+                        break
+                try:
+                    self._proc.stdin.write(cmd_line.strip() + "\n")
+                    self._proc.stdin.flush()
+                    line = self._proc.stdout.readline()
+                    if line and line.strip().startswith("{"):
+                        return json.loads(line.strip())
+                except Exception:
+                    pass
+                self._close_unlocked()
+        if fallback_args is not None:
+            return run_bridge(fallback_args)
+        return {"ok": False, "error": "BridgeDaemon unavailable"}
+
+
+_SHARED_DAEMON = BridgeDaemon()
+atexit.register(_SHARED_DAEMON.close)
+
+
+def get_shared_daemon():
+    return _SHARED_DAEMON
+
+
+def _iso_utc_ms(epoch_ts):
+    dt = datetime.datetime.fromtimestamp(float(epoch_ts), tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def query_whea_since(epoch_ts, smt_stride=None, daemon=None):
     """Queries Windows System Event Log for WHEA-Logger Event ID 18 (fatal MCE) and 19 (corrected hardware error)
-    since epoch_ts, extracting APIC ID -> physical core (0..7) on Ryzen 7 5800X3D."""
+    since epoch_ts using native Win32 wevtapi.dll (<3 ms, millisecond UTC precision, zero PowerShell overhead!)."""
     if os.name != "nt":
         return []
+    iso_utc = _iso_utc_ms(epoch_ts)
+    r = None
+    if daemon is not None:
+        r = daemon.request(f"whea_since {iso_utc}", fallback_args=["--whea-since", iso_utc])
+    elif os.path.isfile(BRIDGE_EXE):
+        r = run_bridge(["--whea-since", iso_utc], timeout=6)
+    if isinstance(r, dict) and r.get("ok") and r.get("native"):
+        return r.get("whea") or []
+
+    # Fallback: PowerShell Get-WinEvent if native wevtapi query is unavailable
     iso = datetime.datetime.fromtimestamp(epoch_ts).strftime("%Y-%m-%dT%H:%M:%S")
     ps = (
         f"$s=[datetime]::Parse('{iso}'); "
@@ -79,6 +179,7 @@ def query_whea_since(epoch_ts):
         )
     except Exception:
         return []
+    stride = smt_stride if smt_stride in (1, 2) else (2 if (os.cpu_count() or 16) >= 16 else 1)
     hits = []
     for line in (p.stdout or "").splitlines():
         if "|" not in line:
@@ -86,7 +187,7 @@ def query_whea_since(epoch_ts):
         eid, msg = line.split("|", 1)
         m = APIC_RE.search(msg)
         apic = int(m.group(1)) if m else -1
-        phys_core = (apic // 2) if 0 <= apic < 16 else -1
+        phys_core = (apic // stride) if 0 <= apic < 8 * stride else -1
         hits.append({
             "id": int(eid) if eid.isdigit() else 18,
             "apic_id": apic,
@@ -170,6 +271,8 @@ def install_autostart(result, work_dir=WORK_DIR):
 $dir = '{ps_dir}'
 $bridge = Join-Path $dir 'x3d_smu_bridge.exe'
 $valsFile = Join-Path $dir 'sweetspot_values.json'
+$stateFile = Join-Path $dir 'tuner_state.json'
+$biosFile = Join-Path $dir 'BIOS_Manuelle_Werte.txt'
 $canary = Join-Path $dir 'boot_canary.lock'
 $log = Join-Path $dir 'watchdog.log'
 function Note($m) {{ Add-Content -Path $log -Value ("[" + (Get-Date -Format s) + "] " + $m) }}
@@ -184,6 +287,7 @@ if (-not (Test-Path $valsFile)) {{ exit 0 }}
 $v = Get-Content $valsFile -Raw | ConvertFrom-Json
 $healed = $false
 $healMsg = ''
+$stride = if ([Environment]::ProcessorCount -ge 16) {{ 2 }} else {{ 1 }}
 
 # Self-healing: check WHEA-Logger Event ID 18/19 since last apply and back off the exact failing physical core!
 try {{
@@ -195,7 +299,7 @@ try {{
         $touched = @()
         foreach ($e in $ev) {{
             if ($e.Message -match 'APIC\\s*ID\\s*:\\s*(\\d+)') {{
-                $core = [math]::Floor([int]$Matches[1] / 2)
+                $core = [math]::Floor([int]$Matches[1] / $stride)
                 if ($core -ge 0 -and $core -lt 8 -and ($touched -notcontains $core)) {{
                     $v.co[$core] = [math]::Min(0, [int]$v.co[$core] + $step)
                     $touched += $core
@@ -221,12 +325,37 @@ $coCsv = ($v.co -join ',')
 $v.last_apply = (Get-Date).ToString('o')
 $v | ConvertTo-Json -Depth 4 | Set-Content -Path $valsFile -Encoding UTF8
 
+# Keep UI state (tuner_state.json) and manual BIOS table in sync after WHEA self-healing
 if ($healed) {{
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("Windows recorded a WHEA CPU error since the last start.`n`nThe 5800X3D Sweet-Spot Tuner automatically applied a safer Curve Optimizer (" + $healMsg + "):`nCO: " + $coCsv + "`n`nTip: Re-run with 'Safest' preset if this repeats.", 'Ryzen 7 5800X3D Sweet-Spot Tuner') | Out-Null
+    try {{
+        if (Test-Path $stateFile) {{
+            $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+            if ($st.result_plain -and $st.result_plain.co) {{
+                $st.result_plain.co = $v.co
+                $st | ConvertTo-Json -Depth 8 | Set-Content -Path $stateFile -Encoding UTF8
+            }}
+        }}
+        if (Test-Path $biosFile) {{
+            $btxt = Get-Content $biosFile -Raw
+            for ($i = 0; $i -lt 8; $i++) {{
+                $absV = [math]::Abs([int]$v.co[$i])
+                $coS = ("{{0,3}}" -f [int]$v.co[$i])
+                $absS = ("{{0,2}}" -f $absV)
+                $btxt = [regex]::Replace($btxt, "Core $i:\\s+Negative\\s+\\d+\\s+\\(CO\\s+-?\\d+\\)", "Core $i:  Negative  $absS   (CO $coS)")
+            }}
+            Set-Content -Path $biosFile -Value $btxt -Encoding UTF8
+        }}
+    }} catch {{ Note ("State sync note: " + $_) }}
 }}
+
+# Wait 15s and clear crash canary BEFORE showing any UI popup so a reboot never falsely trips the canary!
 Start-Sleep -Seconds 15
 Remove-Item $canary -Force -ErrorAction SilentlyContinue
+
+if ($healed) {{
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show("Windows recorded a WHEA CPU error since the last start.`n`nThe 5800X3D Sweet-Spot Tuner automatically applied a safer Curve Optimizer (" + $healMsg + "):`nCO: " + $coCsv + "`n`nBoth the app view and BIOS_Manuelle_Werte.txt have been updated automatically.", 'Ryzen 7 5800X3D Sweet-Spot Tuner') | Out-Null
+}}
 """
     with open(APPLY_PS1, "w", encoding="utf-8") as f:
         f.write(ps1)
@@ -340,6 +469,8 @@ class X3DAutoTuner:
         self.use_ycruncher = use_ycruncher
         self.weak_first = weak_first
         self.cppc_ranks = None
+        self.smt_stride = 2 if (os.cpu_count() or 16) >= 16 else 1
+        self._daemon = get_shared_daemon()
         self.result_plain = None
 
     def get_cppc_ranks(self):
@@ -366,7 +497,7 @@ class X3DAutoTuner:
             self._prog_cb(frac, stage, rem_s)
 
     def reset(self):
-        r = run_bridge(["--reset"])
+        r = self._daemon.request("reset", fallback_args=["--reset"])
         if not r.get("ok"):
             self.log(f"[ERROR] SMU reset failed: {r.get('error') or r}")
             return False
@@ -374,7 +505,7 @@ class X3DAutoTuner:
         return True
 
     def get_co(self):
-        r = run_bridge(["--get-co"])
+        r = self._daemon.request("get_co", fallback_args=["--get-co"])
         if not r.get("ok"):
             self.log(f"[WARN] SMU get_co failed: {r.get('error') or r}")
             return None
@@ -387,44 +518,51 @@ class X3DAutoTuner:
 
     def apply_co_all(self, vec):
         csv = ",".join(str(int(v)) for v in vec)
-        r = run_bridge(["--set-co-all", csv])
+        r = self._daemon.request(f"set_co_all {csv}", fallback_args=["--set-co-all", csv])
         if not r.get("ok"):
             self.log(f"[ERROR] SMU set-co-all({csv}) failed: {r.get('error') or r}")
             return False
         return True
 
     def set_limits(self, ppt_w, tdc_a, edc_a):
-        r = run_bridge(["--set-limits", int(ppt_w), int(tdc_a), int(edc_a)])
+        r = self._daemon.request(
+            f"set_limits {int(ppt_w)} {int(tdc_a)} {int(edc_a)}",
+            fallback_args=["--set-limits", int(ppt_w), int(tdc_a), int(edc_a)],
+        )
         if not r.get("ok"):
             self.log(f"[WARN] SMU set-limits({ppt_w}/{tdc_a}/{edc_a}) note: {r.get('error') or r}")
             return False
         return True
 
-    def status(self):
-        r = run_bridge(["--status"])
+    def status(self, fast=True):
+        cmd = "status_fast" if fast else "status"
+        fb = ["--status-fast"] if fast else ["--status"]
+        r = self._daemon.request(cmd, fallback_args=fb)
         if r.get("ok") and self._tele_cb:
             self._tele_cb(r)
         return r
 
     def check_whea_since(self, epoch_ts):
-        return query_whea_since(epoch_ts)
+        return query_whea_since(epoch_ts, smt_stride=self.smt_stride, daemon=self._daemon)
 
     def cooldown(self, target_c=65.0, max_s=20):
         t0 = time.monotonic()
         while time.monotonic() - t0 < max_s:
             if self.stop_event.is_set():
                 return
-            st = self.status()
+            st = self.status(fast=True)
             if st.get("pm_ok") and float(st.get("tdie_c") or 99.0) <= target_c:
                 return
             time.sleep(1.0)
 
-    def run_stress(self, mode="full", core=0, seconds=15.0, smt=False, sample_cb=None):
-        """Runs x3d_stress.exe while polling live telemetry every ~0.8s."""
+    def run_stress(self, mode="full", core=0, seconds=15.0, smt=False, threads=None, sample_cb=None):
+        """Runs x3d_stress.exe while polling ultra-light PM-table telemetry (~2 ms, zero clock-wake distortion)."""
         if not os.path.isfile(STRESS_EXE):
             return {"ok": False, "reason": "x3d_stress.exe missing"}
         cmd = [STRESS_EXE, "--mode", str(mode), "--seconds", f"{float(seconds):.1f}"]
-        if core < 0:
+        if threads is not None and int(threads) > 0:
+            cmd += ["--threads", str(int(threads))]
+        elif core < 0:
             cmd.append("--all")
         else:
             cmd += ["--core", str(int(core))]
@@ -443,7 +581,7 @@ class X3DAutoTuner:
             if time.monotonic() - t0 > float(seconds) + 45.0:
                 proc.kill()
                 return {"ok": False, "reason": "x3d_stress timeout/hang"}
-            st = self.status()
+            st = self.status(fast=True)
             if sample_cb and st.get("ok"):
                 sample_cb(st)
             time.sleep(0.8)
@@ -452,22 +590,31 @@ class X3DAutoTuner:
         lines = [l.strip() for l in out.splitlines() if l.strip().startswith("{")]
         if lines:
             try:
-                return json.loads(lines[-1])
+                res = json.loads(lines[-1])
+                if res.get("eff_mhz", 0) > 1000 and self._tele_cb:
+                    self._tele_cb({"max_mhz": res["eff_mhz"]})
+                return res
             except Exception:
                 pass
         return {"ok": False, "reason": f"x3d_stress exit {proc.returncode}"}
 
     def run_prime95(self, core_id, seconds):
-        return stress_pack.run_prime95_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event, log_cb=self.log)
+        return stress_pack.run_prime95_core(
+            WORK_DIR, core_id, seconds, stop_event=self.stop_event,
+            log_cb=self.log, smt_stride=self.smt_stride,
+        )
 
     def run_ycruncher(self, core_id, seconds):
-        return stress_pack.run_ycruncher_core(WORK_DIR, core_id, seconds, stop_event=self.stop_event, log_cb=self.log)
+        return stress_pack.run_ycruncher_core(
+            WORK_DIR, core_id, seconds, stop_event=self.stop_event,
+            log_cb=self.log, smt_stride=self.smt_stride,
+        )
 
     # ------------------------------------------------------------------ Public actions
     def run_tuning(self):
         try:
             with open(LOG_FILE, "w", encoding="utf-8") as f:
-                f.write(f"=== Ryzen 7 5800X3D Sweet-Spot Tuner v1.4.1 ({datetime.datetime.now().isoformat()}) ===\n")
+                f.write(f"=== Ryzen 7 5800X3D Sweet-Spot Tuner v1.5.0 ({datetime.datetime.now().isoformat()}) ===\n")
         except OSError:
             pass
 
@@ -476,11 +623,12 @@ class X3DAutoTuner:
             raise RuntimeError(f"Unsupported CPU: {info.get('brand', 'unknown')}. Built exclusively for Ryzen 7 5800X3D.")
         if not info.get("pawnio_ready"):
             raise RuntimeError(info.get("pawnio_error") or "PawnIO driver / RyzenSMU.bin not ready.")
+        self.smt_stride = int(info.get("smt_stride") or (2 if int(info.get("logical_cpus") or 16) >= 16 else 1))
         if info.get("cppc_ok") and isinstance(info.get("cppc_ranks"), list) and len(info["cppc_ranks"]) == 8:
             self.cppc_ranks = [int(x) for x in info["cppc_ranks"]]
         self.log(
             f"[i] CPU: {info.get('brand')} | SMU: {info.get('smu_version')} | "
-            f"PM Table: {info.get('pm_version')} (pm_ok={info.get('pm_ok')})"
+            f"PM Table: {info.get('pm_version')} (pm_ok={info.get('pm_ok')}, SMT={'ON' if self.smt_stride == 2 else 'OFF'})"
             + (f" | AMD CPPC: {self.cppc_ranks}" if self.cppc_ranks else "")
         )
 
@@ -518,12 +666,32 @@ class X3DAutoTuner:
         return res
 
     def run_check(self, mode="stock", custom_co=None, custom_limits=None, minutes=5):
-        """Standalone stability check (stock / tuned / custom per-core CO) without tuning anything."""
+        """Standalone stability check (stock / tuned / custom per-core CO) without altering active values."""
         info = detect_cpu_info()
         if not info.get("is_5800x3d"):
             raise RuntimeError(f"Unsupported CPU: {info.get('brand', 'unknown')}. Built exclusively for Ryzen 7 5800X3D.")
+        self.smt_stride = int(info.get("smt_stride") or (2 if int(info.get("logical_cpus") or 16) >= 16 else 1))
         self.log(f"=== Stability Check ({mode}, {minutes} min) ===")
-        prev_co = self.get_co() or [0] * 8
+
+        # Snapshot active CO and active power limits so we NEVER silently wipe a running Sweet-Spot!
+        st_now = self.status(fast=False) or {}
+        prev_limits = (
+            int(round(float(st_now.get("ppt_limit_w") or smart_engine.STOCK_LIMITS[0]))),
+            int(round(float(st_now.get("tdc_limit_a") or smart_engine.STOCK_LIMITS[1]))),
+            int(round(float(st_now.get("edc_limit_a") or smart_engine.STOCK_LIMITS[2]))),
+        )
+        rb_info = self._daemon.request("get_co", fallback_args=["--get-co"])
+        if rb_info.get("ok") and rb_info.get("readback_supported") and isinstance(rb_info.get("co"), list):
+            prev_co = [int(x) for x in rb_info["co"]]
+        else:
+            prev_co = [0] * 8
+            try:
+                saved = json.load(open(VALUES_FILE, encoding="utf-8"))
+                if isinstance(saved.get("co"), list) and len(saved["co"]) == 8:
+                    prev_co = [int(x) for x in saved["co"]]
+            except Exception:
+                pass
+
         target_co = [0] * 8
         target_lim = smart_engine.STOCK_LIMITS
 
@@ -545,8 +713,9 @@ class X3DAutoTuner:
         self.log(f"[CHECK] Testing CO {target_co} | PPT {target_lim[0]} W / TDC {target_lim[1]} A / EDC {target_lim[2]} A ...")
 
         total_s = max(60, int(minutes) * 60)
-        per_core_s = max(8, int((total_s * 0.55) / 8))
-        all_core_s = max(15, int(total_s * 0.45))
+        per_core_s = max(8, int((total_s * 0.45) / 8))
+        hop_s = max(12, int(total_s * 0.20))
+        all_core_s = max(15, int(total_s * 0.35))
         t0 = time.time()
         max_temp = 0.0
         why = ""
@@ -557,7 +726,7 @@ class X3DAutoTuner:
                 if self.stop_event.is_set():
                     ok, why = None, "Stopped by user"
                     break
-                self.progress((c / 10.0), "hardening", total_s - int(time.time() - t0))
+                self.progress((c / 11.0), "hardening", max(0, total_s - int(time.time() - t0)))
                 self.core_update({"id": c, "co": target_co[c], "status": "testing"})
                 samples = []
                 r = self.run_stress(mode="full", core=c, seconds=per_core_s, sample_cb=lambda s: samples.append(s))
@@ -574,7 +743,16 @@ class X3DAutoTuner:
                 self.core_update({"id": c, "co": target_co[c], "status": "done"})
 
             if ok:
-                self.progress(0.85, "hardening", all_core_s)
+                self.progress(0.75, "hardening", max(0, total_s - int(time.time() - t0)))
+                self.log(f"[CHECK] Dynamic Core-Hopping C6 boost check ({hop_s}s) ...")
+                r_hop = self.run_stress(mode="core_hop", core=-1, seconds=hop_s)
+                if not r_hop.get("ok"):
+                    ok, why = False, f"Core-Hopping failed: {r_hop.get('failed_stage') or r_hop.get('reason')}"
+                elif self.check_whea_since(t0):
+                    ok, why = False, self.check_whea_since(t0)[0]["summary"]
+
+            if ok:
+                self.progress(0.88, "hardening", max(0, total_s - int(time.time() - t0)))
                 samples = []
                 r_all = self.run_stress(mode="full", core=-1, seconds=all_core_s, smt=True, sample_cb=lambda s: samples.append(s))
                 for s in samples:
@@ -584,8 +762,13 @@ class X3DAutoTuner:
                 elif self.check_whea_since(t0):
                     ok, why = False, self.check_whea_since(t0)[0]["summary"]
         finally:
-            self.apply_co_all(prev_co)
-            self.set_limits(*smart_engine.STOCK_LIMITS)
+            if mode == "tuned" and ok:
+                # Keep active tuned values intact when verifying tuned mode!
+                self.apply_co_all(target_co)
+                self.set_limits(*target_lim)
+            else:
+                self.apply_co_all(prev_co)
+                self.set_limits(*prev_limits)
 
         self.progress(1.0 if ok else 0.0, "completed" if ok else "baseline", 0)
         self.result_plain = {

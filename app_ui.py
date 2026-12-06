@@ -23,7 +23,7 @@ from i18n import _
 CREATE_NO_WINDOW = 0x08000000
 
 APP_NAME = "Ryzen 7 5800X3D Sweet-Spot Tuner"
-APP_VERSION = "v1.4.1"
+APP_VERSION = "v1.5.0"
 APP_AUTHOR = "Patrik Mozejko (SpawnItems)"
 APP_COPYRIGHT = "© 2026 Patrik Mozejko · MIT License"
 GITLAB_REPO_URL = "https://gitlab.com/spawnitems-group/5800x3d-sweetspot-tuner"
@@ -147,17 +147,17 @@ F_MONO = ("Cascadia Mono", 9)
 
 def _goals():
     return [
-        ("gamer", _("Max Gaming"), _("Full 5800X3D power limits (142 W) – sustained 4450 MHz boost.")),
-        ("balanced", _("Balanced"), _("Recommended – best speed per watt, noticeably cooler.")),
-        ("efficiency", _("Quiet & cool"), _("Lower PPT/TDC/EDC – much quieter & cooler, max 8 % slower.")),
+        ("gamer", _("Max Gaming"), _("Sweeps 142..95 W + gaming EDC headroom for highest sustained boost (up to 4550 MHz).")),
+        ("balanced", _("Balanced"), _("Recommended – best speed² per watt within 2.5 %, noticeably cooler.")),
+        ("efficiency", _("Quiet & cool"), _("Lower PPT/TDC/EDC (±5 W fine knee) – much quieter & cooler, max 5 % slower.")),
     ]
 
 
 def _presets():
     return [
-        ("rock_solid", _("Safest"), _("Biggest safety margin (+5 CO reserve, longest verification) – for daily gaming.")),
-        ("balanced", _("Standard"), _("Recommended – error-free per-core edge with solid reserve (+3 CO).")),
-        ("aggressive", _("Maximum"), _("Closest to the silicon edge (+1 CO reserve) – for enthusiasts & benchmarks.")),
+        ("rock_solid", _("Safest"), _("Biggest safety margin (CPPC -28..-23, all 8 cores deep-proven, 2 hardening rounds).")),
+        ("balanced", _("Standard"), _("Recommended – deep-proven CPPC curve (-30..-25) + A-B-A Clock-Stretching Guard.")),
+        ("aggressive", _("Maximum"), _("Closest to the silicon edge (CPPC -30..-27) – for enthusiasts & benchmarks.")),
     ]
 
 
@@ -175,10 +175,10 @@ def _phases():
 def _phase_text():
     return {
         "baseline": (_("Verifying hardware & baseline"), _("Checking SMU V/F curve response, CO control and factory baseline speed.")),
-        "weak_cores": (_("Grading all 8 cores (Gold / Silver / Bronze)"), _("Measuring each core's SVI2 voltage at 4450 MHz to grade silicon quality automatically.")),
-        "undervolt": (_("Finding each core's exact edge"), _("VID-guided Anchor & Cluster search: Gold + Bronze anchors first, then smart VID transfer.")),
-        "power": (_("Choosing optimal power limits"), _("Measuring PPT / TDC / EDC grid to match your chosen goal.")),
-        "hardening": (_("Final safety test"), _("All 8 cores together: boost transients, 3D V-Cache, AVX2, resonance, cold boost & optional packs.")),
+        "weak_cores": (_("Grading all 8 cores (Gold / Silver / Bronze)"), _("Reading AMD hardware CPPC preferred-core ranks + live single-core boost & SVI2 Vcore check.")),
+        "undervolt": (_("Finding each core's exact edge"), _("CPPC Anchor search + A-B-A Clock-Stretching Guard + silent Prime95 / y-cruncher edge proof.")),
+        "power": (_("Choosing optimal power limits"), _("2-stage PPT ±5 W knee + 6-thread gaming EDC headroom optimization.")),
+        "hardening": (_("Final safety test"), _("All 8 cores: C6 transients, 16T full soak, dynamic Core-Hopping, cold boost & optional packs.")),
         "completed": (_("Done"), ""),
     }
 
@@ -194,13 +194,13 @@ def _tiles():
 
 def _tips():
     return {
-        "goal_gamer": _("Max Gaming: keeps AMD's full 142 W / 95 A / 140 A limits so the per-core undervolt turns directly into higher sustained boost clocks."),
-        "goal_balanced": _("Balanced (recommended): tests PPT/TDC/EDC points and chooses the best energy-delay optimum (speed² per watt) within 3 % of max speed."),
-        "goal_efficiency": _("Quiet & cool: lowers PPT/TDC/EDC for dramatically lower temperatures and fan noise with minimal gaming impact."),
-        "preset_rock_solid": _("Safest: largest per-core reserve (+5 CO, +6 on weak cores) and two full multi-pattern hardening rounds."),
-        "preset_balanced": _("Standard (recommended): +3 CO reserve (+4 on weak cores) – rock-solid daily stability."),
-        "preset_aggressive": _("Maximum: +1 CO reserve right next to the measured edge. Best for enthusiasts and benchmarks."),
-        "start": _("Starts automatic 5800X3D tuning: verifies SMU response, ranks weak cores by VID, finds each core's exact CO edge, optimizes power limits and hardens everything."),
+        "goal_gamer": _("Max Gaming: sweeps 142..95 W + ±5 W fine bracket + 6T gaming EDC headroom so even thermally limited chips hit peak sustained boost."),
+        "goal_balanced": _("Balanced (recommended): 2-stage PPT/TDC/EDC optimization choosing the best speed² per watt within 2.5 % of max speed."),
+        "goal_efficiency": _("Quiet & cool: lowers PPT/TDC/EDC with ±5 W fine tuning for dramatically lower temperatures and noise (strict 5 % knee)."),
+        "preset_rock_solid": _("Safest: CPPC-shaped -28..-23 (or +3..+5 real-edge reserve), all 8 cores deep-proven with Prime95/y-cruncher and two hardening rounds."),
+        "preset_balanced": _("Standard (recommended): deep-proven CPPC curve (-30..-25), A-B-A Clock-Stretching Guard and Core-Hopping C6 hardening."),
+        "preset_aggressive": _("Maximum: CPPC-shaped -30..-27 right next to the measured edge. Best for enthusiasts and benchmarks."),
+        "start": _("Starts automatic 5800X3D tuning: verifies SMU response, reads AMD CPPC ranks, runs A-B-A Clock-Stretching Guard, optimizes PPT/EDC and hardens all 8 cores."),
         "undo": _("Back to factory: resets all 8 Curve Optimizer offsets to 0, restores stock 142/95/140 limits and removes the Windows startup task."),
         "check": _("Tests factory settings, your tuned values or your own per-core CO values with every load pattern – without changing anything."),
         "more": _("Advanced tuning controls: CO floor, thermal limit, manual PPT/TDC/EDC, weak-core order and startup task."),
@@ -601,6 +601,8 @@ class X3DSweetSpotApp:
         self.cpu_info = {}
         self.pack_st = {}
         self._last_result = None
+        self._idle_poll_job = None
+        self._idle_poll_inflight = False
         self._core_cache = [
             {"id": c, "tier": "–", "delta_vid_mv": 0.0, "co": 0, "status": "idle"} for c in range(8)
         ]
@@ -615,6 +617,68 @@ class X3DSweetSpotApp:
         self.refresh_pack_status()
         self.show_last_result()
         self.root.after(600, self.show_interrupted_run)
+        self._schedule_idle_poll()
+
+    def _schedule_idle_poll(self):
+        if self._idle_poll_job is not None:
+            try:
+                self.root.after_cancel(self._idle_poll_job)
+            except Exception:
+                pass
+        self._idle_poll_job = self.root.after(2500, self._tick_idle_poll)
+
+    def _tick_idle_poll(self):
+        self._idle_poll_job = None
+        if (
+            not self.is_running
+            and not self.pack_busy
+            and not self._idle_poll_inflight
+            and self.cpu_info.get("is_5800x3d")
+            and self.cpu_info.get("pawnio_ready")
+            and self.cpu_info.get("admin")
+        ):
+            self._idle_poll_inflight = True
+
+            def work():
+                try:
+                    r = autotuner.get_shared_daemon().request("status_fast")
+                    if isinstance(r, dict) and r.get("ok") and r.get("pm_ok") and not self.is_running:
+                        self._ui(lambda d=r: self._apply_idle_tele(d))
+                finally:
+                    self._idle_poll_inflight = False
+
+            threading.Thread(target=work, daemon=True).start()
+        self._schedule_idle_poll()
+
+    def _apply_idle_tele(self, t):
+        if self.is_running:
+            return
+        if t.get("tdie_c"):
+            self.metric["tdie_c"].set(f"{t['tdie_c']:.1f} °C")
+        if t.get("pkg_power_w"):
+            self.metric["pkg_power_w"].set(f"{t['pkg_power_w']:.0f} W")
+        if not self._last_result:
+            cores = t.get("cores") or []
+            if cores:
+                avg_co = sum(int(x.get("co", 0)) for x in cores) / len(cores)
+                self.metric["active_co"].set(f"{avg_co:.1f}")
+
+    def relaunch_as_admin(self):
+        """1-click Windows UAC elevation so non-admin users never get stuck."""
+        if os.name != "nt":
+            return
+        try:
+            if getattr(sys, "frozen", False):
+                exe = sys.executable
+                params = " ".join(f'"{a}"' for a in sys.argv[1:])
+            else:
+                exe = sys.executable
+                params = f'"{os.path.abspath(__file__)}"'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, autotuner.WORK_DIR, 1)
+            if rc > 32:
+                self.root.destroy()
+        except Exception as e:
+            messagebox.showwarning(_("Administrator required"), str(e), parent=self.root)
 
     # ------------------------------------------------------------------ theme & language rebuild
     def _rebuild_ui(self, new_theme=None):
@@ -1475,12 +1539,18 @@ class X3DSweetSpotApp:
         if not info.get("admin"):
             self.status_led.set(LED_WARN)
             self.status_lbl.config(text=_("Ryzen 7 5800X3D · Run as Administrator"), fg=TAG_WARN)
+            if not self.is_running:
+                self.start_btn.config(text=_("Restart as Administrator"), command=self.relaunch_as_admin)
         elif not info.get("pawnio_ready"):
             self.status_led.set(LED_WARN)
             self.status_lbl.config(text=_("Ryzen 7 5800X3D · Set up PawnIO"), fg=TAG_WARN)
+            if not self.is_running:
+                self.start_btn.config(text=_("1-Click Setup (PawnIO)"), command=self.open_pack_popup)
         else:
             self.status_led.set(LED_OK)
             self.status_lbl.config(text=_("Ryzen 7 5800X3D · Ready"), fg=TEXT)
+            if not self.is_running:
+                self.start_btn.config(text=_("Start"), command=self.start_tuning)
         # Pre-display AMD hardware CPPC ranks on idle cells if no saved result is active yet
         ranks = info.get("cppc_ranks")
         if info.get("cppc_ok") and isinstance(ranks, list) and len(ranks) == 8 and not self._last_result and not self.is_running:
@@ -1854,15 +1924,36 @@ class X3DSweetSpotApp:
             ),
         )
         self.info_title.config(text=_("Measured before vs. after"))
+        base = r.get("baseline") or {}
+        tuned = r.get("tuned") or {}
+        if base.get("tdie_c") and tuned.get("tdie_c"):
+            t_str = f"{base['tdie_c']:.1f} → {tuned['tdie_c']:.1f} °C ({g.get('delta_temp_c', 0.0):+.1f} °C)"
+        else:
+            t_str = f"{g.get('delta_temp_c', 0.0):+.1f} °C"
+        if base.get("pkg_power_w") and tuned.get("pkg_power_w"):
+            w_str = f"{base['pkg_power_w']:.0f} → {tuned['pkg_power_w']:.0f} W ({g.get('delta_power_w', 0.0):+.1f} W)"
+        else:
+            w_str = f"{g.get('delta_power_w', 0.0):+.1f} W"
+
+        guards = r.get("stretch_guards") or []
+        guard_line = ""
+        if guards:
+            g_items = ", ".join(
+                f"C{x['core']} ({x['from_co']} → {x['to_co']}" + (f", +{x['mhz_delta']} MHz" if x.get("mhz_delta") else "") + ")"
+                for x in guards
+            )
+            guard_line = "\n" + _("Clock-Stretching Guard saved: {items}").format(items=g_items)
+
         self.info_text.config(text=_(
-            "Temperature: {dt:+.1f} °C  |  Power: {dw:+.1f} W  |  Speed: {dp:+.1f} %  |  Efficiency: {de:+.1f} %\n"
-            "Per-Core CO: {co}\n"
+            "Temperature: {t}  |  Power: {w}  |  Speed: {dp:+.1f} %  |  Efficiency: {de:+.1f} %\n"
+            "Per-Core CO: {co}{guard}\n"
             "Values are applied automatically on Windows logon & sleep resume (with Crash Canary + WHEA Self-Healing), "
             "or copy them into your BIOS from BIOS_Manuelle_Werte.txt."
         ).format(
-            dt=g.get("delta_temp_c", 0.0), dw=g.get("delta_power_w", 0.0),
+            t=t_str, w=w_str,
             dp=g.get("perf_pct", 0.0), de=g.get("eff_pct", 0.0),
             co=" / ".join(f"C{i}:{v}" for i, v in enumerate(co)),
+            guard=guard_line,
         ))
         self.info_bios_link.pack(anchor="w", padx=18, pady=(0, 10))
         self.share_row.pack(fill="x", pady=(8, 0))

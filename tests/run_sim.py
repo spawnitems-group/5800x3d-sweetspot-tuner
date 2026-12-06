@@ -51,6 +51,9 @@ class Simulated5800X3D:
 
         self.stress_calls = 0
         self.active_core = -1
+        self.eta_history = []
+        self.saw_core_hop = False
+        self.saw_6t_gaming = False
 
     def log(self, m):
         self.logs.append(m)
@@ -59,7 +62,7 @@ class Simulated5800X3D:
         self.core_events.append(d)
 
     def progress(self, frac, stage, rem_s):
-        pass
+        self.eta_history.append((frac, stage, rem_s))
 
     def get_cppc_ranks(self):
         return list(self.cppc_ranks)
@@ -114,9 +117,13 @@ class Simulated5800X3D:
     def cooldown(self, target_c=65.0, max_s=20):
         pass
 
-    def run_stress(self, mode="full", core=0, seconds=10.0, smt=False, sample_cb=None):
+    def run_stress(self, mode="full", core=0, seconds=10.0, smt=False, threads=None, sample_cb=None):
         self.stress_calls += 1
         self.active_core = core
+        if mode == "core_hop":
+            self.saw_core_hop = True
+        if threads == 6:
+            self.saw_6t_gaming = True
         st = self.status()
         if sample_cb:
             sample_cb(st)
@@ -219,14 +226,21 @@ def test_full_pipeline():
             assert r2["limits"]["ppt_w"] == 80, f"2-stage ±5 W Quiet & cool should nail 80 W knee, got {r2['limits']}"
             print(f"   PASS: Strong-chip v1.4 shaping CO={r2['co']} | ±5 W knee={r2['limits']}")
 
-        # Verify Automatic Silent Clock-Stretching Detection on Core 4!
+        # Verify Automatic A-B-A Clock-Stretching Guard on Core 4 (without double reserve penalty!)
         with tempfile.TemporaryDirectory() as td3:
             hw3 = Simulated5800X3D(true_edge=[-30] * 8, stretch_core=4, stretch_below=-26)
             r3 = fast_engine(hw3, td3, preset="balanced", goal="gamer").search()
             assert r3["ok"] and r3["stable"]
             assert any("[STRETCH] Core 4" in l for l in hw3.logs), "Clock stretching on Core 4 was NOT detected!"
             assert r3["edges"]["4"] == -26, f"Expected Core 4 edge backed off to -26, got {r3['edges']['4']}"
-            print(f"   PASS: Clock-stretching guard caught Core 4 -> edge={r3['edges']['4']}, final CO={r3['co']}")
+            assert r3["co"][4] == -25, f"Expected stretch-only gentle margin (-25, no double penalty!), got {r3['co'][4]}"
+            assert r3["stretch_guards"] and r3["stretch_guards"][0]["core"] == 4
+            assert hw3.saw_core_hop, "Phase 5 dynamic core_hop did not run!"
+            assert hw3.saw_6t_gaming, "Phase 4C 6-thread gaming EDC burst did not run!"
+            # Verify monotonic ETA (never jumps upward mid-run!)
+            rems = [x[2] for x in hw3.eta_history]
+            assert all(rems[i] <= rems[i - 1] for i in range(1, len(rems))), f"Non-monotonic ETA: {rems[:15]}"
+            print(f"   PASS: A-B-A stretch guard (C4 -> {r3['co'][4]}), core_hop, 6T EDC & monotonic ETA verified.")
 
         # Check per-core CO stays strictly safe (>= true_edge + reserve)
         for c in range(8):
@@ -308,20 +322,32 @@ def test_i18n_completeness():
 
 
 def test_real_x3d_stress_binary():
-    print("5. Testing compiled native x3d_stress.exe & x3d_smu_bridge.exe --info ...")
+    print("5. Testing compiled native x3d_stress.exe (full + core_hop + 6T bench) & x3d_smu_bridge.exe (--info + --whea-since) ...")
     exe = os.path.join(ROOT, "x3d_stress.exe")
     assert os.path.isfile(exe), "x3d_stress.exe not compiled yet!"
     p = subprocess.run([exe, "--mode", "full", "--core", "0", "--seconds", "2"], capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, f"x3d_stress failed: {p.stdout} {p.stderr}"
     data = json.loads([l for l in p.stdout.splitlines() if l.startswith("{")][-1])
     assert data["ok"] and data["errors"] == 0 and data["cycles"] > 0 and data.get("eff_mhz", 0) > 2000
+
+    p_hop = subprocess.run([exe, "--mode", "core_hop", "--seconds", "1.2"], capture_output=True, text=True, timeout=20)
+    assert p_hop.returncode == 0
+    hop_d = json.loads([l for l in p_hop.stdout.splitlines() if l.startswith("{")][-1])
+    assert hop_d["ok"] and hop_d["errors"] == 0 and hop_d["cycles"] > 0
+
     bridge = os.path.join(ROOT, "x3d_smu_bridge.exe")
     assert os.path.isfile(bridge), "x3d_smu_bridge.exe not compiled yet!"
     pb = subprocess.run([bridge, "--info"], capture_output=True, text=True, timeout=10)
     assert pb.returncode == 0
     binfo = json.loads([l for l in pb.stdout.splitlines() if l.startswith("{")][-1])
     assert binfo["ok"] and isinstance(binfo.get("cppc_ranks"), list) and len(binfo["cppc_ranks"]) == 8
-    print(f"   PASS: x3d_stress.exe ({data['cycles']} cycles, eff_mhz={data['eff_mhz']:.1f} MHz) | bridge CPPC={binfo['cppc_ranks']} (ok={binfo['cppc_ok']}).")
+    assert binfo.get("smt_stride") in (1, 2)
+
+    pw = subprocess.run([bridge, "--whea-since", "2026-12-06T00:00:00.000Z"], capture_output=True, text=True, timeout=10)
+    assert pw.returncode == 0
+    winfo = json.loads([l for l in pw.stdout.splitlines() if l.startswith("{")][-1])
+    assert winfo["ok"] and winfo.get("native") is True and isinstance(winfo.get("whea"), list)
+    print(f"   PASS: x3d_stress.exe ({data['cycles']} cycles, eff_mhz={data['eff_mhz']:.1f} MHz, core_hop={hop_d['cycles']} cyc) | bridge CPPC={binfo['cppc_ranks']} + native wevtapi WHEA OK.")
 
 
 if __name__ == "__main__":

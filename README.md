@@ -23,28 +23,29 @@ Same clean philosophy and visual design system as the **RDNA 4 Sweet-Spot Tuner*
 | Workload | What it catches on Ryzen 7 5800X3D |
 |---|---|
 | **Boost Trap** | Light scalar/SSE FP64 chain keeping a single core pinned at max 4450 MHz boost — where Zen 3 CO fails first |
-| **Micro-Transients (C6 WHEA Killer)** | Alternates rapid micro-stutters and deep 90–165 ms CC6 power-gating sleeps immediately followed by 4450 MHz boost / FFT / AVX2 wake spikes |
+| **Micro-Transients (C6 WHEA Killer)** | Alternates rapid micro-stutters and deep 90–165 ms CC6 power-gating sleeps immediately followed by 4550 MHz boost / FFT / AVX2 wake spikes |
+| **Dynamic Core-Hopping (`core_hop`)** | Single peak-boost worker migrating across all 8 cores with 75–125 ms CC6 sleeps — catches real-world desktop & gaming thread-migration WHEA 18 crashes |
 | **Variable 4K–64K SSE2 FFT Sweep** | Sweeps 5 deterministic Radix-2 FP64 FFT sizes (4 KB–64 KB, L1D → L2 hot) with bit-exact triple-reference verification |
 | **3D V-Cache Thrasher** | Full 96 MB stacked L3 stride & cache-line integrity check |
 | **AVX2 + FMA3 Vector** | Heavy vector dot-product & FMA chains exposing droop under wide execution |
 | **VRM Resonance Sweep** | 5–500 Hz load modulation sweep exciting power-delivery droop resonance |
-| **Prime95 SSE (1-click optional)** | Downloaded into `.\prime95\`: single-core 4–21K SSE FFT with worker-stall & `results.txt` error detection |
-| **y-cruncher (1-click optional)** | Downloaded into `.\ycruncher\`: Zen 3 `19-ZN2 ~ Kagari` `BKT` / `BBP` / `SFTv4` bursts with strict output verification |
+| **Prime95 SSE (1-click optional)** | Downloaded into `.\prime95\`: 100 % hidden single-core 4–21K SSE FFT with worker-stall, `results.txt` error detection & live UI streaming |
+| **y-cruncher (1-click optional)** | Downloaded into `.\ycruncher\`: 100 % hidden Zen 3 `19-ZN2 ~ Kagari` `BKT` / `BBP` / `SFTv4` / `N63` bursts with live UI streaming |
 
 ---
 
-## How the 5-Phase SmartEngine v4 Works (~8–11 min on Standard)
+## How the 5-Phase SmartEngine v5 Works (~8–11 min on Standard)
 
-1. **Hardware Verification & Thermal-Equalized Baseline:** Resets CO to `0`, verifies SMU V/F curve response (`CO 0` vs `CO -20`), runs optional Prime95 / y-cruncher sanity checks at CO `0`, and measures a clean 16-thread factory baseline (`GOPS`, true live `MHz`, `W`, `°C`).
-2. **Hardware CPPC & Silicon Quality Profiler:** Reads AMD's factory-fused CPPC core ranks and runs a per-core health & SVI2 Vcore scan (with pinned `eff_mhz`), grading all 8 cores cleanly into **Gold / Silver / Bronze** in the live 8-Core Matrix (`C0`–`C7`).
-3. **Deep-Proven CPPC Curve Shaping & Automatic Clock-Stretching Guard:**
-   * Probes **Anchor 1 (Best Gold)** directly at `-25 → -30` and **Anchor 2 (Weakest Bronze)** at `gold_edge + 10`, then interpolates all remaining 6 cores along AMD's CPPC silicon curve with exact 1-step bisection.
-   * **Deep Edge Proof:** Proves lower-CPPC / Bronze cores directly at the edge with C6 Idle-to-Boost spikes + Prime95 SSE + y-cruncher, unlocking tighter verified reserves (`Standard`: Gold `-30`, Silver `-29..-27`, Bronze `-26..-25`!).
-   * **Automatic Clock-Stretching Guard:** Compares each core's pinned 1-cycle ALU `eff_mhz` & `GOPS` at edge vs. `edge + 6` — if deeper CO silently drops effective clock (> 45 MHz) or throughput (> 1.5 %), it backs off automatically to the true peak-clock point!
-4. **2-Stage Precision PPT + TDC / EDC Power Optimizer:**
+1. **Hardware Verification & Thermal-Equalized Baseline:** Persistent `x3d_smu_bridge.exe --daemon` loads PawnIO once (`< 2 ms` polls, native Win32 `wevtapi.dll` WHEA checks `< 3 ms`), verifies SMU V/F curve response (`CO 0` vs safe `CO -15`), checks optional Prime95/y-cruncher at CO `0`, and measures a clean 16-thread baseline (`GOPS`, interleaved under-load `eff_mhz`, `W`, `°C`).
+2. **Hardware CPPC & Silicon Quality Profiler:** Reads AMD's factory-fused CPPC core ranks (SMT-on & SMT-off safe) and runs a per-core health & SVI2 Vcore scan, grading all 8 cores cleanly into **Gold / Silver / Bronze** in the live 8-Core Matrix (`C0`–`C7`).
+3. **Deep-Proven CPPC Curve Shaping & A-B-A Clock-Stretching Guard:**
+   * Probes **Anchor 1 (Best Gold)** directly at `-25 → -30` and **Anchor 2 (Weakest Bronze)** at `gold_edge + 10`, then interpolates all remaining 6 cores along AMD's CPPC curve with exact 1-step bisection and APIC-aware neighbor WHEA attribution.
+   * **Deep Edge Proof:** Proves lower-CPPC / Bronze cores directly at the edge with C6 Idle-to-Boost spikes + silent Prime95 SSE + y-cruncher, unlocking tighter verified reserves (`Standard`: Gold `-30`, Silver `-29..-27`, Bronze `-26..-25`).
+   * **A-B-A Clock-Stretching Guard:** Compares each core's interleaved under-load `eff_mhz` & `GOPS` at edge vs. `edge + 6` with an A-B-A confirmation pass (zero OS-jitter false positives) and separates soft stretch walls (`+1..+2`) from hard error walls (`+2..+5`).
+4. **2-Stage Precision PPT + TDC / Gaming-EDC Power Optimizer:**
    * **Stage 4A (Coarse Knee):** Evaluates generous-headroom PPT points (`Max Gaming` also checks `142 / 120 / 105 / 95 W` because cooler `105–120 W` often boosts higher than thermally throttled `142 W`!).
-   * **Stage 4B (±5 W Fine Bracket + EDC Headroom):** Brackets `±5 W` around the winning knee and tests `+15 A EDC` headroom so single-/few-core gaming boosts stay unchoked at 4450 MHz.
-5. **Risk-Weighted Multi-Pattern Hardening & C6 Cold-Boost Soak:** All 8 cores pass the upgraded C6 Idle-to-Boost WHEA killer + 16-thread all-core `full` soak + cold-boost check (plus Prime95/y-cruncher on any unproven risk cores). Any error or **WHEA-Logger Event ID 18/19** APIC ID automatically backs off the exact failing core by `+2` and re-verifies.
+   * **Stage 4B–4C (±5 W Fine Bracket + 6T Gaming EDC Headroom):** Brackets `±5 W` around the winning knee and verifies `+15 A EDC` headroom with a 6-thread gaming burst so gaming 1 % lows stay unchoked at peak boost.
+5. **Risk-Weighted Multi-Pattern Hardening, Core-Hopping & Cold-Boost Soak:** All 8 cores pass C6 Idle-to-Boost transients + 16-thread all-core `full` soak + **Dynamic Core-Hopping (`core_hop`)** + cold-boost check (plus silent Prime95/y-cruncher on any unproven risk cores). Any error or **WHEA-Logger Event ID 18/19** APIC ID automatically backs off the exact failing core by `+2` and re-verifies.
 
 ---
 

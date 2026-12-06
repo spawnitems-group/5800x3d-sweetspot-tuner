@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -86,6 +87,7 @@ struct CpuInfo {
     uint32_t stepping = 0;
     int logical_cpus = 0;
     int physical_cores = 0;
+    int smt_stride = 2;
     bool is_vermeer = false;
     bool is_5800x3d = false;
     int cppc_ranks[NUM_CORES] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -95,7 +97,7 @@ struct CpuInfo {
 // Reads AMD hardware-fused CPPC Preferred Core ranking via Win32 GetSystemCpuSetInformation.
 // Each 32-byte SYSTEM_CPU_SET_INFORMATION record (Type == 0) stores:
 //   offset 14 (uint8): LogicalProcessorIndex
-//   offset 15 (uint8): CoreIndex
+//   offset 15 (uint8): CoreIndex (works identically with SMT ON and SMT OFF!)
 //   offset 20 (uint8): SchedulingClass (exact AMD CPPC preferred-core rank, matches Hydra 1:1!)
 void detect_cppc_ranks(CpuInfo& info) {
     using FnGetCpuSet = BOOL (WINAPI*)(void*, ULONG, PULONG, HANDLE, ULONG);
@@ -111,25 +113,38 @@ void detect_cppc_ranks(CpuInfo& info) {
     std::vector<uint8_t> buf(req, 0);
     if (!fn(buf.data(), req, &req, nullptr, 0)) return;
 
-    int seen[NUM_CORES] = {0};
-    int ranks[NUM_CORES] = {0};
+    struct Rec { int core_idx; int sched_cls; };
+    std::vector<Rec> recs;
+    std::vector<int> unique_cores;
     size_t off = 0;
     while (off + 24 <= req) {
         uint32_t sz = *reinterpret_cast<const uint32_t*>(buf.data() + off);
         uint32_t tp = *reinterpret_cast<const uint32_t*>(buf.data() + off + 4);
         if (sz < 24 || off + sz > req) break;
         if (tp == 0) {
-            uint8_t logical_idx = buf[off + 14];
-            uint8_t sched_cls   = buf[off + 20];
-            int phys = static_cast<int>(logical_idx) / 2;
-            if (phys >= 0 && phys < NUM_CORES) {
-                if (!seen[phys] || static_cast<int>(sched_cls) > ranks[phys]) {
-                    ranks[phys] = static_cast<int>(sched_cls);
-                }
-                seen[phys] = 1;
+            int core_idx = static_cast<int>(buf[off + 15]);
+            int sched_cls = static_cast<int>(buf[off + 20]);
+            recs.push_back({core_idx, sched_cls});
+            if (std::find(unique_cores.begin(), unique_cores.end(), core_idx) == unique_cores.end()) {
+                unique_cores.push_back(core_idx);
             }
         }
         off += sz;
+    }
+
+    std::sort(unique_cores.begin(), unique_cores.end());
+    if (unique_cores.size() != NUM_CORES) return;
+
+    int seen[NUM_CORES] = {0};
+    int ranks[NUM_CORES] = {0};
+    for (const auto& r : recs) {
+        auto it = std::find(unique_cores.begin(), unique_cores.end(), r.core_idx);
+        if (it == unique_cores.end()) continue;
+        int phys = static_cast<int>(it - unique_cores.begin());
+        if (!seen[phys] || r.sched_cls > ranks[phys]) {
+            ranks[phys] = r.sched_cls;
+        }
+        seen[phys] = 1;
     }
 
     int lo = 999, hi = -1, count = 0;
@@ -248,6 +263,7 @@ CpuInfo detect_cpu() {
         }
     }
     if (info.physical_cores <= 0) info.physical_cores = std::max(1, info.logical_cpus / 2);
+    info.smt_stride = (info.logical_cpus >= info.physical_cores * 2) ? 2 : 1;
 
     // Vermeer = AuthenticAMD, Family 0x19, Model 0x21 (stepping 0/2; 5800X3D is stepping 2)
     info.is_vermeer = (info.vendor == "AuthenticAMD" && info.family == 0x19 && info.model == 0x21);
@@ -549,10 +565,14 @@ public:
 
     std::string co_get_path = "none";
     std::string co_set_path = "none";
+    bool co_readback_checked = false;
+    bool co_readback_ok = false;
+    int last_co[NUM_CORES] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     // Auto-detect working Vermeer CO readback path (RSMU 0xD5 -> RSMU 0x48 -> MP1 0x48 -> RSMU 0x2C)
     bool get_co(int core, int& out_co) {
         if (core < 0 || core >= NUM_CORES) return false;
+        if (co_readback_checked && !co_readback_ok) return false;
         const uint32_t mask = make_vermeer_core_mask(core);
 
         struct Probe { const char* name; bool mp1; uint32_t cmd; };
@@ -569,7 +589,11 @@ public:
                 if (co_get_path == p.name) {
                     uint32_t args[6] = { mask, 0, 0, 0, 0, 0 }, st = 0;
                     bool ok = p.mp1 ? send_mp1(p.cmd, args, st) : send_rsmu(p.cmd, args, st);
-                    if (ok) { out_co = decode_co_resp(args[0]); return true; }
+                    if (ok) {
+                        out_co = decode_co_resp(args[0]);
+                        last_co[core] = out_co;
+                        return true;
+                    }
                 }
             }
         }
@@ -579,10 +603,15 @@ public:
             bool ok = p.mp1 ? send_mp1(p.cmd, args, st) : send_rsmu(p.cmd, args, st);
             if (ok) {
                 co_get_path = p.name;
+                co_readback_checked = true;
+                co_readback_ok = true;
                 out_co = decode_co_resp(args[0]);
+                last_co[core] = out_co;
                 return true;
             }
         }
+        co_readback_checked = true;
+        co_readback_ok = false;
         return false;
     }
 
@@ -609,6 +638,7 @@ public:
             }
         }
         if (!ok) return false;
+        last_co[core] = val;
         int rb = 0;
         if (get_co(core, rb)) return (rb == val);
         return true;  // Set succeeded; firmware has no CO readback -> verified via V/F Effect Check
@@ -629,18 +659,23 @@ public:
         return ok1 && ok2 && ok3;
     }
 
-    // Read Vermeer PM table floats via PawnIO RyzenSMU module (exact DEFINE_IOCTL_SIZED: resolve out=2, update out=0)
+    // Read Vermeer PM table floats via PawnIO RyzenSMU module (caches resolve result across daemon polls)
     bool read_pm_table(uint32_t& out_ver, std::vector<float>& floats) {
         if (!ready_) return false;
         GlobalPciLock lock;
 
-        ULONG64 res_out[2] = {0};
         SIZE_T ret = 0;
-        HRESULT hr = p_exec_(handle_, "ioctl_resolve_pm_table", nullptr, 0, res_out, 2, &ret);
-        if (FAILED(hr) || ret < 1) return false;
-        out_ver = static_cast<uint32_t>(res_out[0]);
-        size_t pm_bytes = (ret >= 2 && res_out[1] >= 64 && res_out[1] <= 8192)
-                              ? static_cast<size_t>(res_out[1]) : 0x5D0;
+        if (!pm_resolved_) {
+            ULONG64 res_out[2] = {0};
+            HRESULT hr = p_exec_(handle_, "ioctl_resolve_pm_table", nullptr, 0, res_out, 2, &ret);
+            if (FAILED(hr) || ret < 1) return false;
+            pm_ver_cache_ = static_cast<uint32_t>(res_out[0]);
+            pm_bytes_cache_ = (ret >= 2 && res_out[1] >= 64 && res_out[1] <= 8192)
+                                  ? static_cast<size_t>(res_out[1]) : 0x5D0;
+            pm_resolved_ = true;
+        }
+        out_ver = pm_ver_cache_;
+        size_t pm_bytes = pm_bytes_cache_;
 
         // Refresh PM table in DRAM (exact out_size = 0)
         p_exec_(handle_, "ioctl_update_pm_table", nullptr, 0, nullptr, 0, &ret);
@@ -650,7 +685,7 @@ public:
         if (qwords < 64) qwords = 185;
         std::vector<ULONG64> raw(qwords, 0);
         ret = 0;
-        hr = p_exec_(handle_, "ioctl_read_pm_table", nullptr, 0, raw.data(), raw.size(), &ret);
+        HRESULT hr = p_exec_(handle_, "ioctl_read_pm_table", nullptr, 0, raw.data(), raw.size(), &ret);
         if (FAILED(hr) || ret < 16) return false;
 
         floats.resize(ret * 2);
@@ -666,6 +701,9 @@ private:
     FnPawnExecute p_exec_ = nullptr;
     FnPawnClose p_close_ = nullptr;
     bool ready_ = false;
+    bool pm_resolved_ = false;
+    uint32_t pm_ver_cache_ = 0;
+    size_t pm_bytes_cache_ = 0x5D0;
 };
 
 struct CoreTele {
@@ -697,7 +735,7 @@ static bool sane_f(float v, float lo, float hi) {
     return std::isfinite(v) && v >= lo && v <= hi;
 }
 
-void parse_vermeer_pm(uint32_t ver, const std::vector<float>& f, Telemetry& t) {
+void parse_vermeer_pm(uint32_t ver, const std::vector<float>& f, Telemetry& t, bool with_clock = false) {
     t.pm_ver = ver;
     if (f.size() < 40) return;
 
@@ -719,12 +757,6 @@ void parse_vermeer_pm(uint32_t ver, const std::vector<float>& f, Telemetry& t) {
     }
 
     // Per-core arrays on Vermeer single-CCD (0x380905 / 0x380904, 8 cores):
-    // Typical layout in 0x380905 (byte offsets / 4):
-    //   CORE_POWER   @ 0x26C / 4 = 155 .. 162 (8 floats, W)
-    //   CORE_VOLTAGE @ 0x28C / 4 = 163 .. 170 (8 floats, V)
-    //   CORE_TEMP    @ 0x2AC / 4 = 171 .. 178 (8 floats, C)
-    //   CORE_FREQ    @ 0x30C / 4 = 195 .. 202 (8 floats, GHz)
-    // Dual-CCD 0x380805 uses 16-element blocks (power@155, volt@171, temp@187, freq@235).
     const bool is_dual = (ver == 0x380805 || ver == 0x380804);
     const size_t idx_pwr  = 155;
     const size_t idx_volt = is_dual ? 171 : 163;
@@ -742,19 +774,348 @@ void parse_vermeer_pm(uint32_t ver, const std::vector<float>& f, Telemetry& t) {
             t.cores[c].temp_c = f[idx_temp + c];
         else
             t.cores[c].temp_c = t.tdie_c;
-        // Measure true live effective frequency via 1-cycle ALU probe (immune to AGESA PM-table offset shifts)
         t.cores[c].mhz = 0.0;
     }
-    double live_mhz = measure_live_mhz();
-    t.max_mhz = (live_mhz >= 1500.0 && live_mhz <= 4650.0) ? live_mhz : 0.0;
-    for (int c = 0; c < NUM_CORES; ++c) {
-        t.cores[c].mhz = t.max_mhz;
+    if (with_clock) {
+        double live_mhz = measure_live_mhz();
+        t.max_mhz = (live_mhz >= 1500.0 && live_mhz <= 4650.0) ? live_mhz : 0.0;
+        for (int c = 0; c < NUM_CORES; ++c) {
+            t.cores[c].mhz = t.max_mhz;
+        }
     }
     t.pm_ok = (t.tdie_c > 0.0 || t.pkg_power_w > 0.0);
 }
 
+// ---------------------------------------------------------------------------
+// Native Win32 WHEA 18/19 Event Log Reader (wevtapi.dll - <3 ms, millisecond UTC precision, zero PowerShell!)
+// ---------------------------------------------------------------------------
+struct WheaHit {
+    int id = 18;
+    int apic_id = -1;
+    int core = -1;
+    std::string summary;
+};
+
+static std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+static std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return "";
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static int parse_int_after(const std::string& xml, const std::string& needle) {
+    size_t p = xml.find(needle);
+    if (p == std::string::npos) return -1;
+    p += needle.size();
+    while (p < xml.size() && (xml[p] == ' ' || xml[p] == '\t' || xml[p] == ':' || xml[p] == '>')) p++;
+    if (p >= xml.size() || !std::isdigit(static_cast<unsigned char>(xml[p]))) return -1;
+    return std::atoi(xml.c_str() + p);
+}
+
+class NativeWheaReader {
+public:
+    using EVT_HANDLE = HANDLE;
+    using FnEvtQuery  = EVT_HANDLE (WINAPI*)(EVT_HANDLE, LPCWSTR, LPCWSTR, DWORD);
+    using FnEvtNext   = BOOL (WINAPI*)(EVT_HANDLE, DWORD, EVT_HANDLE*, DWORD, DWORD, PDWORD);
+    using FnEvtRender = BOOL (WINAPI*)(EVT_HANDLE, EVT_HANDLE, DWORD, DWORD, PVOID, PDWORD, PDWORD);
+    using FnEvtClose  = BOOL (WINAPI*)(EVT_HANDLE);
+
+    NativeWheaReader() {
+        lib_ = LoadLibraryA("wevtapi.dll");
+        if (lib_) {
+            p_query_  = reinterpret_cast<FnEvtQuery>(GetProcAddress(lib_, "EvtQuery"));
+            p_next_   = reinterpret_cast<FnEvtNext>(GetProcAddress(lib_, "EvtNext"));
+            p_render_ = reinterpret_cast<FnEvtRender>(GetProcAddress(lib_, "EvtRender"));
+            p_close_  = reinterpret_cast<FnEvtClose>(GetProcAddress(lib_, "EvtClose"));
+            ok_ = (p_query_ && p_next_ && p_render_ && p_close_);
+        }
+    }
+    ~NativeWheaReader() {
+        if (lib_) FreeLibrary(lib_);
+    }
+
+    bool query_since(const std::string& iso_utc, int smt_stride, std::vector<WheaHit>& hits) {
+        hits.clear();
+        if (!ok_) return false;
+        // Sanitize ISO-8601 UTC timestamp (strictly digits, '-', ':', '.', 'T', 'Z')
+        std::string clean_ts;
+        clean_ts.reserve(iso_utc.size());
+        for (char c : iso_utc) {
+            if ((c >= '0' && c <= '9') || c == '-' || c == ':' || c == '.' || c == 'T' || c == 'Z') {
+                clean_ts.push_back(c);
+            }
+        }
+        if (clean_ts.size() < 19) return false;
+        std::string xpath =
+            "*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and (EventID=18 or EventID=19) "
+            "and TimeCreated[@SystemTime>='" + clean_ts + "']]]";
+        std::wstring wxpath = utf8_to_wide(xpath);
+
+        // EvtQueryChannelPath (0x1) | EvtQueryReverseDirection (0x200)
+        EVT_HANDLE hq = p_query_(nullptr, L"System", wxpath.c_str(), 0x1 | 0x200);
+        if (!hq) return true;  // No matching events or inaccessible -> empty
+
+        EVT_HANDLE evs[16] = {nullptr};
+        DWORD returned = 0;
+        while (p_next_(hq, 16, evs, 1000, 0, &returned) && returned > 0) {
+            for (DWORD i = 0; i < returned; ++i) {
+                DWORD used = 0, props = 0;
+                p_render_(nullptr, evs[i], 1 /* EvtRenderEventXml */, 0, nullptr, &used, &props);
+                if (used > 0 && used < 65536) {
+                    std::vector<wchar_t> wbuf((used / sizeof(wchar_t)) + 2, L'\0');
+                    if (p_render_(nullptr, evs[i], 1, used, wbuf.data(), &used, &props)) {
+                        std::string xml = wide_to_utf8(std::wstring(wbuf.data()));
+                        WheaHit h;
+                        int eid = parse_int_after(xml, "<EventID");
+                        if (eid == 18 || eid == 19) h.id = eid;
+                        else if (xml.find(">19</EventID>") != std::string::npos) h.id = 19;
+                        else h.id = 18;
+
+                        int apic = parse_int_after(xml, "Name='ApicId'>");
+                        if (apic < 0) apic = parse_int_after(xml, "Name=\"ApicId\">");
+                        if (apic < 0) apic = parse_int_after(xml, "APIC ID");
+                        h.apic_id = apic;
+                        int stride = (smt_stride >= 1 && smt_stride <= 2) ? smt_stride : 2;
+                        h.core = (apic >= 0 && apic < NUM_CORES * stride) ? (apic / stride) : -1;
+                        h.summary = "WHEA ID " + std::to_string(h.id);
+                        if (h.core >= 0) {
+                            h.summary += " Core " + std::to_string(h.core) + " (APIC " + std::to_string(h.apic_id) + ")";
+                        }
+                        hits.push_back(h);
+                    }
+                }
+                p_close_(evs[i]);
+            }
+            if (hits.size() >= 32) break;
+        }
+        p_close_(hq);
+        return true;
+    }
+
+private:
+    HMODULE lib_ = nullptr;
+    FnEvtQuery p_query_ = nullptr;
+    FnEvtNext p_next_ = nullptr;
+    FnEvtRender p_render_ = nullptr;
+    FnEvtClose p_close_ = nullptr;
+    bool ok_ = false;
+};
+
 void print_error(const std::string& msg) {
     std::printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(msg).c_str());
+    std::fflush(stdout);
+}
+
+void print_info_json(const CpuInfo& cpu, bool admin, PawnSmu& smu, bool smu_ok) {
+    uint32_t smu_ver = smu_ok ? smu.get_smu_version() : 0;
+    uint32_t pm_ver = 0;
+    std::vector<float> pf;
+    bool pm_ok = smu_ok ? smu.read_pm_table(pm_ver, pf) : false;
+
+    std::printf(
+        "{\"ok\":true,\"brand\":\"%s\",\"vendor\":\"%s\",\"family\":%u,\"model\":%u,"
+        "\"stepping\":%u,\"physical_cores\":%d,\"logical_cpus\":%d,\"smt_stride\":%d,"
+        "\"is_vermeer\":%s,\"is_5800x3d\":%s,\"admin\":%s,"
+        "\"cppc_ok\":%s,\"cppc_ranks\":[%d,%d,%d,%d,%d,%d,%d,%d],"
+        "\"pawnio_ready\":%s,\"pawnio_dll\":\"%s\",\"ryzensmu_mod\":\"%s\","
+        "\"smu_version\":\"0x%08X\",\"pm_ok\":%s,\"pm_version\":\"0x%06X\","
+        "\"pawnio_error\":\"%s\"}\n",
+        json_escape(cpu.brand).c_str(),
+        json_escape(cpu.vendor).c_str(),
+        cpu.family, cpu.model, cpu.stepping,
+        cpu.physical_cores, cpu.logical_cpus, cpu.smt_stride,
+        cpu.is_vermeer ? "true" : "false",
+        cpu.is_5800x3d ? "true" : "false",
+        admin ? "true" : "false",
+        cpu.cppc_ok ? "true" : "false",
+        cpu.cppc_ranks[0], cpu.cppc_ranks[1], cpu.cppc_ranks[2], cpu.cppc_ranks[3],
+        cpu.cppc_ranks[4], cpu.cppc_ranks[5], cpu.cppc_ranks[6], cpu.cppc_ranks[7],
+        smu_ok ? "true" : "false",
+        json_escape(smu.dll_path).c_str(),
+        json_escape(smu.mod_path).c_str(),
+        smu_ver,
+        pm_ok ? "true" : "false",
+        pm_ver,
+        json_escape(smu.last_error).c_str()
+    );
+    std::fflush(stdout);
+}
+
+void print_status_json(PawnSmu& smu, bool with_co, bool with_clock) {
+    Telemetry tele;
+    uint32_t pm_ver = 0;
+    std::vector<float> pf;
+    if (smu.read_pm_table(pm_ver, pf)) {
+        parse_vermeer_pm(pm_ver, pf, tele, with_clock);
+    }
+    for (int c = 0; c < NUM_CORES; ++c) {
+        tele.cores[c].id = c;
+        if (with_co) {
+            if (!smu.get_co(c, tele.cores[c].co)) {
+                tele.cores[c].co = smu.last_co[c];
+            }
+        } else {
+            tele.cores[c].co = smu.last_co[c];
+        }
+    }
+    std::printf(
+        "{\"ok\":true,\"pm_ok\":%s,\"pm_version\":\"0x%06X\","
+        "\"tdie_c\":%.1f,\"pkg_power_w\":%.1f,\"ppt_limit_w\":%.0f,"
+        "\"tdc_a\":%.1f,\"tdc_limit_a\":%.0f,\"edc_a\":%.1f,\"edc_limit_a\":%.0f,"
+        "\"vcore_v\":%.4f,\"max_mhz\":%.0f,\"cores\":[",
+        tele.pm_ok ? "true" : "false",
+        tele.pm_ver,
+        tele.tdie_c, tele.pkg_power_w, tele.ppt_limit_w,
+        tele.tdc_a, tele.tdc_limit_a, tele.edc_a, tele.edc_limit_a,
+        tele.vcore_v, tele.max_mhz
+    );
+    for (int c = 0; c < NUM_CORES; ++c) {
+        const auto& k = tele.cores[c];
+        std::printf("%s{\"id\":%d,\"mhz\":%.0f,\"vid_v\":%.4f,\"temp_c\":%.1f,\"power_w\":%.2f,\"co\":%d}",
+                    c ? "," : "", k.id, k.mhz, k.vid_v, k.temp_c, k.power_w, k.co);
+    }
+    std::printf("]}\n");
+    std::fflush(stdout);
+}
+
+void print_whea_json(NativeWheaReader& reader, const std::string& iso_utc, int smt_stride) {
+    std::vector<WheaHit> hits;
+    bool ok = reader.query_since(iso_utc, smt_stride, hits);
+    std::printf("{\"ok\":%s,\"native\":true,\"whea\":[", ok ? "true" : "false");
+    for (size_t i = 0; i < hits.size(); ++i) {
+        std::printf("%s{\"id\":%d,\"apic_id\":%d,\"core\":%d,\"summary\":\"%s\"}",
+                    i ? "," : "", hits[i].id, hits[i].apic_id, hits[i].core,
+                    json_escape(hits[i].summary).c_str());
+    }
+    std::printf("]}\n");
+    std::fflush(stdout);
+}
+
+int dispatch_smu_cmd(const std::string& cmd, const std::vector<std::string>& pos,
+                     const CpuInfo& cpu, bool admin, PawnSmu& smu, NativeWheaReader& whea_reader) {
+    if (cmd == "ping" || cmd == "--ping") {
+        std::printf("{\"ok\":true,\"pong\":true}\n");
+        std::fflush(stdout);
+        return 0;
+    }
+    if (cmd == "info" || cmd == "--info") {
+        print_info_json(cpu, admin, smu, smu.is_ready());
+        return 0;
+    }
+    if (cmd == "whea_since" || cmd == "--whea-since") {
+        if (pos.empty()) { print_error("Usage: --whea-since <ISO8601_UTC>"); return 1; }
+        print_whea_json(whea_reader, pos[0], cpu.smt_stride);
+        return 0;
+    }
+    if (cmd == "selftest" || cmd == "--selftest") {
+        uint32_t ver = smu.get_smu_version();
+        int co0 = 0;
+        bool rb = smu.get_co(0, co0);
+        std::printf("{\"ok\":%s,\"smu_version\":\"0x%08X\",\"co_readback_ok\":%s,\"core0_co\":%d}\n",
+                    (ver != 0 && rb) ? "true" : "false", ver, rb ? "true" : "false", co0);
+        std::fflush(stdout);
+        return (ver != 0 && rb) ? 0 : 2;
+    }
+    if (cmd == "get_co" || cmd == "--get-co") {
+        int vals[NUM_CORES] = {0};
+        for (int c = 0; c < NUM_CORES; ++c) {
+            if (!smu.get_co(c, vals[c])) {
+                std::printf("{\"ok\":true,\"readback_supported\":false,\"co\":[0,0,0,0,0,0,0,0],\"note\":\"%s\"}\n",
+                            json_escape(smu.last_error).c_str());
+                std::fflush(stdout);
+                return 0;
+            }
+        }
+        std::printf("{\"ok\":true,\"readback_supported\":true,\"path\":\"%s\",\"co\":[%d,%d,%d,%d,%d,%d,%d,%d]}\n",
+                    smu.co_get_path.c_str(),
+                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (cmd == "set_co" || cmd == "--set-co") {
+        if (pos.size() < 2) { print_error("Usage: --set-co <core 0..7> <offset -30..0>"); return 1; }
+        int core = std::atoi(pos[0].c_str());
+        int val  = std::max(CO_MIN, std::min(CO_MAX, std::atoi(pos[1].c_str())));
+        if (!smu.set_co(core, val)) {
+            print_error("SMU rejected CO " + std::to_string(val) + " on core " + std::to_string(core));
+            return 2;
+        }
+        std::printf("{\"ok\":true,\"core\":%d,\"co\":%d}\n", core, val);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (cmd == "set_co_all" || cmd == "--set-co-all") {
+        if (pos.empty()) { print_error("Usage: --set-co-all c0,c1,c2,c3,c4,c5,c6,c7"); return 1; }
+        std::vector<int> vals;
+        std::stringstream ss(pos[0]);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            vals.push_back(std::max(CO_MIN, std::min(CO_MAX, std::atoi(item.c_str()))));
+        }
+        if (vals.size() == 1) vals.assign(NUM_CORES, vals[0]);
+        if (vals.size() != NUM_CORES) { print_error("Expected 8 comma-separated CO values."); return 1; }
+        for (int c = 0; c < NUM_CORES; ++c) {
+            if (!smu.set_co(c, vals[c])) {
+                print_error("SMU rejected CO " + std::to_string(vals[c]) + " on core " + std::to_string(c));
+                return 2;
+            }
+        }
+        std::printf("{\"ok\":true,\"co\":[%d,%d,%d,%d,%d,%d,%d,%d]}\n",
+                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (cmd == "set_limits" || cmd == "--set-limits") {
+        if (pos.size() < 3) { print_error("Usage: --set-limits <ppt_w> <tdc_a> <edc_a>"); return 1; }
+        int ppt = std::max(PPT_MIN_W, std::min(PPT_MAX_W, std::atoi(pos[0].c_str())));
+        int tdc = std::max(TDC_MIN_A, std::min(TDC_MAX_A, std::atoi(pos[1].c_str())));
+        int edc = std::max(EDC_MIN_A, std::min(EDC_MAX_A, std::atoi(pos[2].c_str())));
+        if (!smu.set_limits(ppt, tdc, edc)) { print_error("SMU rejected PPT/TDC/EDC limits."); return 2; }
+        std::printf("{\"ok\":true,\"ppt_w\":%d,\"tdc_a\":%d,\"edc_a\":%d}\n", ppt, tdc, edc);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (cmd == "reset" || cmd == "--reset") {
+        bool ok_co = true;
+        for (int c = 0; c < NUM_CORES; ++c) {
+            ok_co = smu.set_co(c, 0) && ok_co;
+        }
+        bool ok_lim = smu.set_limits(PPT_MAX_W, TDC_MAX_A, EDC_MAX_A);
+        bool ok = ok_co;
+        std::printf("{\"ok\":%s,\"co_path\":\"%s\",\"limits_ok\":%s,\"co\":[0,0,0,0,0,0,0,0],\"ppt_w\":%d,\"tdc_a\":%d,\"edc_a\":%d,\"error\":\"%s\"}\n",
+                    ok ? "true" : "false",
+                    smu.co_set_path.c_str(),
+                    ok_lim ? "true" : "false",
+                    PPT_MAX_W, TDC_MAX_A, EDC_MAX_A,
+                    ok ? "" : json_escape(smu.last_error).c_str());
+        std::fflush(stdout);
+        return ok ? 0 : 2;
+    }
+    if (cmd == "status_fast" || cmd == "--status-fast") {
+        print_status_json(smu, false, false);
+        return 0;
+    }
+    if (cmd == "status_clock" || cmd == "--status-clock") {
+        print_status_json(smu, true, true);
+        return 0;
+    }
+    if (cmd == "status" || cmd == "--status") {
+        print_status_json(smu, true, false);
+        return 0;
+    }
+    print_error("Unknown command: " + cmd);
+    return 1;
 }
 
 }  // namespace
@@ -765,9 +1126,9 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--info" || a == "--status" || a == "--get-co" ||
-            a == "--set-co" || a == "--set-co-all" || a == "--set-limits" ||
-            a == "--reset" || a == "--selftest") {
+        if (a == "--info" || a == "--status" || a == "--status-fast" || a == "--status-clock" ||
+            a == "--get-co" || a == "--set-co" || a == "--set-co-all" || a == "--set-limits" ||
+            a == "--reset" || a == "--selftest" || a == "--whea-since" || a == "--daemon") {
             cmd = a;
         } else {
             pos.push_back(a);
@@ -776,41 +1137,18 @@ int main(int argc, char** argv) {
 
     CpuInfo cpu = detect_cpu();
     bool admin = is_admin_process();
+    NativeWheaReader whea_reader;
 
     if (cmd == "--info") {
         PawnSmu smu;
         bool smu_ok = smu.init();
-        uint32_t smu_ver = smu_ok ? smu.get_smu_version() : 0;
-        uint32_t pm_ver = 0;
-        std::vector<float> pf;
-        bool pm_ok = smu_ok ? smu.read_pm_table(pm_ver, pf) : false;
+        print_info_json(cpu, admin, smu, smu_ok);
+        return 0;
+    }
 
-        std::printf(
-            "{\"ok\":true,\"brand\":\"%s\",\"vendor\":\"%s\",\"family\":%u,\"model\":%u,"
-            "\"stepping\":%u,\"physical_cores\":%d,\"logical_cpus\":%d,"
-            "\"is_vermeer\":%s,\"is_5800x3d\":%s,\"admin\":%s,"
-            "\"cppc_ok\":%s,\"cppc_ranks\":[%d,%d,%d,%d,%d,%d,%d,%d],"
-            "\"pawnio_ready\":%s,\"pawnio_dll\":\"%s\",\"ryzensmu_mod\":\"%s\","
-            "\"smu_version\":\"0x%08X\",\"pm_ok\":%s,\"pm_version\":\"0x%06X\","
-            "\"pawnio_error\":\"%s\"}\n",
-            json_escape(cpu.brand).c_str(),
-            json_escape(cpu.vendor).c_str(),
-            cpu.family, cpu.model, cpu.stepping,
-            cpu.physical_cores, cpu.logical_cpus,
-            cpu.is_vermeer ? "true" : "false",
-            cpu.is_5800x3d ? "true" : "false",
-            admin ? "true" : "false",
-            cpu.cppc_ok ? "true" : "false",
-            cpu.cppc_ranks[0], cpu.cppc_ranks[1], cpu.cppc_ranks[2], cpu.cppc_ranks[3],
-            cpu.cppc_ranks[4], cpu.cppc_ranks[5], cpu.cppc_ranks[6], cpu.cppc_ranks[7],
-            smu_ok ? "true" : "false",
-            json_escape(smu.dll_path).c_str(),
-            json_escape(smu.mod_path).c_str(),
-            smu_ver,
-            pm_ok ? "true" : "false",
-            pm_ver,
-            json_escape(smu.last_error).c_str()
-        );
+    if (cmd == "--whea-since") {
+        if (pos.empty()) { print_error("Usage: --whea-since <ISO8601_UTC>"); return 1; }
+        print_whea_json(whea_reader, pos[0], cpu.smt_stride);
         return 0;
     }
 
@@ -825,135 +1163,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (cmd == "--selftest") {
-        uint32_t ver = smu.get_smu_version();
-        int co0 = 0;
-        bool rb = smu.get_co(0, co0);
-        std::printf("{\"ok\":%s,\"smu_version\":\"0x%08X\",\"co_readback_ok\":%s,\"core0_co\":%d}\n",
-                    (ver != 0 && rb) ? "true" : "false", ver, rb ? "true" : "false", co0);
-        return (ver != 0 && rb) ? 0 : 2;
-    }
-
-    if (cmd == "--get-co") {
-        int vals[NUM_CORES] = {0};
-        for (int c = 0; c < NUM_CORES; ++c) {
-            if (!smu.get_co(c, vals[c])) {
-                std::printf("{\"ok\":true,\"readback_supported\":false,\"co\":[0,0,0,0,0,0,0,0],\"note\":\"%s\"}\n",
-                            json_escape(smu.last_error).c_str());
-                return 0;
+    if (cmd == "--daemon") {
+        std::printf("{\"ok\":true,\"daemon\":true,\"smt_stride\":%d}\n", cpu.smt_stride);
+        std::fflush(stdout);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
             }
-        }
-        std::printf("{\"ok\":true,\"readback_supported\":true,\"path\":\"%s\",\"co\":[%d,%d,%d,%d,%d,%d,%d,%d]}\n",
-                    smu.co_get_path.c_str(),
-                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]);
-        return 0;
-    }
-
-    if (cmd == "--set-co") {
-        if (pos.size() < 2) {
-            print_error("Usage: --set-co <core 0..7> <offset -30..0>");
-            return 1;
-        }
-        int core = std::atoi(pos[0].c_str());
-        int val  = std::max(CO_MIN, std::min(CO_MAX, std::atoi(pos[1].c_str())));
-        if (!smu.set_co(core, val)) {
-            print_error("SMU rejected CO " + std::to_string(val) + " on core " + std::to_string(core));
-            return 2;
-        }
-        std::printf("{\"ok\":true,\"core\":%d,\"co\":%d}\n", core, val);
-        return 0;
-    }
-
-    if (cmd == "--set-co-all") {
-        if (pos.empty()) {
-            print_error("Usage: --set-co-all c0,c1,c2,c3,c4,c5,c6,c7");
-            return 1;
-        }
-        std::vector<int> vals;
-        std::stringstream ss(pos[0]);
-        std::string item;
-        while (std::getline(ss, item, ',')) {
-            vals.push_back(std::max(CO_MIN, std::min(CO_MAX, std::atoi(item.c_str()))));
-        }
-        if (vals.size() == 1) vals.assign(NUM_CORES, vals[0]);
-        if (vals.size() != NUM_CORES) {
-            print_error("Expected 8 comma-separated CO values.");
-            return 1;
-        }
-        for (int c = 0; c < NUM_CORES; ++c) {
-            if (!smu.set_co(c, vals[c])) {
-                print_error("SMU rejected CO " + std::to_string(vals[c]) + " on core " + std::to_string(c));
-                return 2;
+            if (line.empty()) continue;
+            std::istringstream iss(line);
+            std::string dcmd;
+            iss >> dcmd;
+            if (dcmd == "quit" || dcmd == "exit") {
+                std::printf("{\"ok\":true,\"bye\":true}\n");
+                std::fflush(stdout);
+                break;
             }
+            std::vector<std::string> dpos;
+            std::string tok;
+            while (iss >> tok) dpos.push_back(tok);
+            dispatch_smu_cmd(dcmd, dpos, cpu, admin, smu, whea_reader);
         }
-        std::printf("{\"ok\":true,\"co\":[%d,%d,%d,%d,%d,%d,%d,%d]}\n",
-                    vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]);
         return 0;
     }
 
-    if (cmd == "--set-limits") {
-        if (pos.size() < 3) {
-            print_error("Usage: --set-limits <ppt_w> <tdc_a> <edc_a>");
-            return 1;
-        }
-        int ppt = std::max(PPT_MIN_W, std::min(PPT_MAX_W, std::atoi(pos[0].c_str())));
-        int tdc = std::max(TDC_MIN_A, std::min(TDC_MAX_A, std::atoi(pos[1].c_str())));
-        int edc = std::max(EDC_MIN_A, std::min(EDC_MAX_A, std::atoi(pos[2].c_str())));
-        if (!smu.set_limits(ppt, tdc, edc)) {
-            print_error("SMU rejected PPT/TDC/EDC limits.");
-            return 2;
-        }
-        std::printf("{\"ok\":true,\"ppt_w\":%d,\"tdc_a\":%d,\"edc_a\":%d}\n", ppt, tdc, edc);
-        return 0;
-    }
-
-    if (cmd == "--reset") {
-        bool ok_co = true;
-        for (int c = 0; c < NUM_CORES; ++c) {
-            ok_co = smu.set_co(c, 0) && ok_co;
-        }
-        bool ok_lim = smu.set_limits(PPT_MAX_W, TDC_MAX_A, EDC_MAX_A);
-        bool ok = ok_co;
-        std::printf("{\"ok\":%s,\"co_path\":\"%s\",\"limits_ok\":%s,\"co\":[0,0,0,0,0,0,0,0],\"ppt_w\":%d,\"tdc_a\":%d,\"edc_a\":%d,\"error\":\"%s\"}\n",
-                    ok ? "true" : "false",
-                    smu.co_set_path.c_str(),
-                    ok_lim ? "true" : "false",
-                    PPT_MAX_W, TDC_MAX_A, EDC_MAX_A,
-                    ok ? "" : json_escape(smu.last_error).c_str());
-        return ok ? 0 : 2;
-    }
-
-    if (cmd == "--status") {
-        Telemetry tele;
-        uint32_t pm_ver = 0;
-        std::vector<float> pf;
-        if (smu.read_pm_table(pm_ver, pf)) {
-            parse_vermeer_pm(pm_ver, pf, tele);
-        }
-        for (int c = 0; c < NUM_CORES; ++c) {
-            tele.cores[c].id = c;
-            smu.get_co(c, tele.cores[c].co);
-        }
-        std::printf(
-            "{\"ok\":true,\"pm_ok\":%s,\"pm_version\":\"0x%06X\","
-            "\"tdie_c\":%.1f,\"pkg_power_w\":%.1f,\"ppt_limit_w\":%.0f,"
-            "\"tdc_a\":%.1f,\"tdc_limit_a\":%.0f,\"edc_a\":%.1f,\"edc_limit_a\":%.0f,"
-            "\"vcore_v\":%.4f,\"max_mhz\":%.0f,\"cores\":[",
-            tele.pm_ok ? "true" : "false",
-            tele.pm_ver,
-            tele.tdie_c, tele.pkg_power_w, tele.ppt_limit_w,
-            tele.tdc_a, tele.tdc_limit_a, tele.edc_a, tele.edc_limit_a,
-            tele.vcore_v, tele.max_mhz
-        );
-        for (int c = 0; c < NUM_CORES; ++c) {
-            const auto& k = tele.cores[c];
-            std::printf("%s{\"id\":%d,\"mhz\":%.0f,\"vid_v\":%.4f,\"temp_c\":%.1f,\"power_w\":%.2f,\"co\":%d}",
-                        c ? "," : "", k.id, k.mhz, k.vid_v, k.temp_c, k.power_w, k.co);
-        }
-        std::printf("]}\n");
-        return 0;
-    }
-
-    print_error("Unknown command: " + cmd);
-    return 1;
+    return dispatch_smu_cmd(cmd, pos, cpu, admin, smu, whea_reader);
 }

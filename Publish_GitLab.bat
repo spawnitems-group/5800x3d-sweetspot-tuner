@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-set "VER=v1.4.1"
+set "VER=v1.5.0"
 set "REPO=https://gitlab.com/spawnitems-group/5800x3d-sweetspot-tuner"
 
 powershell -NoProfile -Command "if (-not (Test-Path '5800X3D_SweetSpot_Tuner.exe') -or -not (Test-Path '_internal') -or (Get-Item '5800X3D_SweetSpot_Tuner.exe').LastWriteTime -lt (Get-ChildItem *.py | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime) { exit 1 }"
@@ -13,7 +13,7 @@ if errorlevel 1 (
 )
 
 if not exist "Portable_Release\.git" git init -b main Portable_Release >nul
-for %%f in (README.md CHANGELOG.md LICENSE .gitignore app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py x3d_smu_bridge.cpp x3d_stress.cpp Build_Windows.bat Start_Tuner.bat Publish_GitLab.bat verify.ps1 5800x3d_tuner_llm_kontextdatei.md RELEASE_NOTES_v1.4.1.md i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do (
+for %%f in (README.md CHANGELOG.md LICENSE .gitignore app_ui.py autotuner.py smart_engine.py stress_pack.py preflight.py make_version_info.py x3d_smu_bridge.cpp x3d_stress.cpp Build_Windows.bat Start_Tuner.bat Publish_GitLab.bat verify.ps1 5800x3d_tuner_llm_kontextdatei.md RELEASE_NOTES_v1.5.0.md i18n.py i18n_de.py i18n_es.py i18n_fr.py i18n_pt.py i18n_uk.py i18n_zh.py i18n_ja.py i18n_hi.py i18n_ar.py) do (
   if exist "%%f" copy /y "%%f" "Portable_Release\" >nul
 )
 if exist "tests" robocopy "tests" "Portable_Release\tests" /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
@@ -24,7 +24,7 @@ del /q *.exe 2>nul
 git remote remove origin 2>nul
 git remote get-url gitlab >nul 2>&1 || git remote add gitlab %REPO%.git
 git add -A
-git commit -q -m "%VER%: Ryzen 7 5800X3D Sweet-Spot Tuner - Hardware CPPC ranking, continuous curve shaping, live ALU clock sensor & Sweet-Spot knee power optimizer" 2>nul
+git commit -q -m "%VER%: Persistent BridgeDaemon, native Win32 WHEA, A-B-A Clock-Stretching Guard, Core-Hopping C6 killer & UX funnel polish" 2>nul
 git push gitlab HEAD:main
 if errorlevel 1 (
   echo.

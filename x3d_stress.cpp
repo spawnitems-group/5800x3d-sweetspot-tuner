@@ -1,14 +1,15 @@
-// x3d_stress.cpp (v1.4.0) - Deterministic bit-exact CPU stress & stability engine for AMD Ryzen 7 5800X3D (Zen 3)
+// x3d_stress.cpp (v1.5.0) - Deterministic bit-exact CPU stress & stability engine for AMD Ryzen 7 5800X3D (Zen 3)
 // SpawnItems (MIT License) - Zero external dependencies, static C++17 / Win32.
 //
 // Targets every real-world Zen 3 / 5800X3D Curve Optimizer failure mode:
-//   1. boost_trap : Light scalar/SSE FP64 + integer chains that keep a single core pinned at max boost (4450 MHz)
-//   2. transients : C6 Idle-to-Boost WHEA Killer (deep 90-160 ms CC6 power-gating sleeps -> instant 4450 MHz boost/FFT/AVX2 bursts)
-//   3. sse_fft    : Variable 4K-64K SSE2/FP64 radix-2 FFT sweep (L1D -> L2 hot, Prime95-style single-core boost math)
-//   4. vcache     : Full 96 MB L3 3D V-Cache thrashing + pointer-chase + bit-exact checksum verification
-//   5. avx2_fma   : Heavy AVX2/FMA3 vector dot-product & polynomial chains (voltage droop under wide vector load)
-//   6. resonance  : 5-500 Hz load modulation sweep to excite VRM power-delivery droop resonance
-// Plus per-core 1-cycle ALU effective clock measurement (`eff_mhz`) for automatic silent clock-stretching detection!
+//   1. boost_trap : Light scalar/SSE FP64 + integer chains that keep a single core pinned at max boost (4550 MHz)
+//   2. transients : C6 Idle-to-Boost WHEA Killer (deep 90-165 ms CC6 power-gating sleeps -> instant 4550 MHz wake spikes)
+//   3. core_hop   : Dynamic Core-Hopping WHEA Killer (1 boost thread migrating across all 8 cores with CC6 sleeps)
+//   4. sse_fft    : Variable 4K-64K SSE2/FP64 radix-2 FFT sweep (L1D -> L2 hot, Prime95-style single-core boost math)
+//   5. vcache     : Full 96 MB L3 3D V-Cache thrashing + pointer-chase + bit-exact checksum verification
+//   6. avx2_fma   : Heavy AVX2/FMA3 vector dot-product & polynomial chains (voltage droop under wide vector load)
+//   7. resonance  : 5-500 Hz load modulation sweep to excite VRM power-delivery droop resonance
+// Plus interleaved under-load 1-cycle ALU effective clock (`eff_mhz`) for automatic silent clock-stretching detection!
 //
 // Every workload computes a deterministic reference hash three times (triple-modular redundancy) before
 // verification and checks EVERY iteration bit-for-bit. Any single flipped bit is reported immediately as JSON.
@@ -18,6 +19,7 @@
 #include <intrin.h>
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -35,11 +37,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 struct Config {
-    std::string mode = "full";   // full, quick, boost_trap, transients, sse_fft, vcache, avx2_fma, resonance, bench, selftest
+    std::string mode = "full";   // full, quick, boost_trap, transients, core_hop, sse_fft, vcache, avx2_fma, resonance, bench, selftest
     int core = 0;                // physical core 0..7, or -1 for all cores
     bool smt = false;            // also run on sibling logical thread (core*2 + 1)
     double seconds = 15.0;
-    int threads = 1;
+    int threads = 0;             // >0 overrides target thread count (e.g. 6-thread gaming burst)
     bool quiet = false;
 };
 
@@ -279,14 +281,14 @@ struct WorkerResult {
 };
 
 // Measures true physical effective clock (MHz) on the ALREADY-PINNED core via a 64x-unrolled 1-cycle ALU chain.
-// Detects silent Zen 3 clock stretching with ~0.2% precision in ~6 ms.
-double measure_pinned_eff_mhz() {
+// Detects silent Zen 3 clock stretching with ~0.2% precision in ~1.8 ms per sample.
+double measure_pinned_eff_mhz(int rounds = 3) {
     LARGE_INTEGER freq{}, t0{}, t1{};
     QueryPerformanceFrequency(&freq);
     uint64_t x = 1;
     double best = 0.0;
-    const int iters = 120000;  // * 64 = 7.68M dependent 1-cycle adds (~1.8 ms per burst)
-    for (int k = 0; k < 3; ++k) {
+    const int iters = 110000;  // * 64 = 7.04M dependent 1-cycle adds (~1.6 ms per sample)
+    for (int k = 0; k < rounds; ++k) {
         QueryPerformanceCounter(&t0);
         for (int i = 0; i < iters; ++i) {
             __asm__ volatile (
@@ -320,6 +322,7 @@ double measure_pinned_eff_mhz() {
 }
 
 void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
+                const std::vector<int>& hop_targets,
                 std::atomic<bool>& stop_flag, WorkerResult& res) {
     res.logical_cpu = logical_cpu;
     pin_thread_to_logical(logical_cpu);
@@ -402,6 +405,8 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
 
     auto t_start = Clock::now();
     uint64_t step = 0;
+    std::vector<double> mhz_samples;
+    double next_mhz_sample = 0.35;
 
     auto elapsed_s = [&]() {
         return std::chrono::duration<double>(Clock::now() - t_start).count();
@@ -421,10 +426,31 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
         } else if (cfg.mode == "vcache") {
             if (do_vcache() != ref_vcache) { res.errors++; res.failed_stage = "vcache"; stop_flag.store(true); break; }
             res.ops += 131072 * 8;
+        } else if (cfg.mode == "core_hop") {
+            // Dynamic Core-Hopping WHEA Killer: migrates 1 peak-boost worker across all physical cores
+            // with alternating CC6 power-gating sleeps (75-145 ms) + immediate 4550 MHz wake bursts!
+            if (!hop_targets.empty()) {
+                // Non-sequential stride (3) hits distant cores so previous core stays in CC6
+                size_t idx = static_cast<size_t>((step * 3 + (step / hop_targets.size())) % hop_targets.size());
+                int cur_l = hop_targets[idx];
+                res.logical_cpu = cur_l;
+                pin_thread_to_logical(cur_l);
+            }
+            // Brief deep CC6 sleep so the newly selected core snaps from ~0.2 V idle to 4550 MHz
+            DWORD sleep_ms = static_cast<DWORD>((step % 4 == 0) ? 125 : (step % 2 == 0 ? 75 : 18));
+            Sleep(sleep_ms);
+            if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "core_hop_boost"; stop_flag.store(true); break; }
+            int k = static_cast<int>(step % 5);
+            if (do_fft_k(k) != ref_fft[k]) { res.errors++; res.failed_stage = "core_hop_fft"; stop_flag.store(true); break; }
+            if (step % 3 == 0) {
+                if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "core_hop_avx2"; stop_flag.store(true); break; }
+                res.ops += VEC_N * 40 * 4;
+            }
+            res.ops += 45000 * 6 + FFT_SIZES[k] * 100;
         } else if (cfg.mode == "transients") {
             // C6 Idle-to-Boost WHEA Killer:
             // Alternates micro-stutters (1-22 ms) AND deep CC6 power-gating sleeps (90-165 ms)
-            // immediately followed by 4450 MHz Boost-Trap + Variable 4K-64K FFT + AVX2 wake spikes!
+            // immediately followed by 4550 MHz Boost-Trap + Variable 4K-64K FFT + AVX2 wake spikes!
             if (do_boost() != ref_boost) { res.errors++; res.failed_stage = "transients_boost"; stop_flag.store(true); break; }
             if (step % 3 == 0) {
                 if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "transients_avx2_spike"; stop_flag.store(true); break; }
@@ -437,7 +463,7 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
             res.ops += 45000 * 6;
             DWORD sleep_ms = static_cast<DWORD>(1 + ((step * 7) % 22));
             if (step % 5 == 0) sleep_ms = 90;        // CC6 core power-gate -> sharp wake Vdroop
-            else if (step % 9 == 0) sleep_ms = 165;  // deep C6 idle -> sudden 4450 MHz single-core spike
+            else if (step % 9 == 0) sleep_ms = 165;  // deep C6 idle -> sudden 4550 MHz single-core spike
             Sleep(sleep_ms);
         } else if (cfg.mode == "resonance") {
             static const int periods_us[] = {2000, 4000, 8000, 16000, 33000, 66000, 100000};
@@ -451,10 +477,16 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
             DWORD sleep_ms = static_cast<DWORD>(std::max(1, (p_us / 2) / 1000));
             Sleep(sleep_ms);
         } else if (cfg.mode == "bench") {
-            // Deterministic mixed throughput benchmark (fixed 16 KB FFT + AVX2 FMA) for exact before/after & stretch checks
+            // Deterministic mixed throughput benchmark (fixed 16 KB FFT + AVX2 FMA) with interleaved under-load eff_mhz!
             if (do_fft() != ref_fft[2]) { res.errors++; res.failed_stage = "bench_fft"; stop_flag.store(true); break; }
             if (do_vec() != ref_vec) { res.errors++; res.failed_stage = "bench_vec"; stop_flag.store(true); break; }
             res.ops += FFT_N * 100 + VEC_N * 40 * 4;
+            double el = elapsed_s();
+            if (el >= next_mhz_sample && mhz_samples.size() < 12) {
+                double m = measure_pinned_eff_mhz(1);
+                if (m > 1000.0) mhz_samples.push_back(m);
+                next_mhz_sample = el + 0.35;
+            }
         } else if (cfg.mode == "quick") {
             // Fast search screen: Boost-Trap -> Variable 4K-64K FFT -> C6 Transient -> AVX2
             switch (step % 4) {
@@ -515,9 +547,14 @@ void run_worker(const Config& cfg, const CpuFeatures& feat, int logical_cpu,
         step++;
     }
 
-    // Measure true physical effective clock directly on this pinned core (used for silent clock-stretching detection)
+    // Report median under-load effective clock if sampled during bench, else take a pinned measurement
     if (res.errors == 0 && (cfg.mode == "bench" || cfg.mode == "quick" || cfg.mode == "full")) {
-        res.eff_mhz = measure_pinned_eff_mhz();
+        if (!mhz_samples.empty()) {
+            std::sort(mhz_samples.begin(), mhz_samples.end());
+            res.eff_mhz = mhz_samples[mhz_samples.size() / 2];
+        } else {
+            res.eff_mhz = measure_pinned_eff_mhz(3);
+        }
     }
 }
 
@@ -542,11 +579,12 @@ int main(int argc, char** argv) {
         if ((a == "--mode" || a == "-m") && i + 1 < argc) cfg.mode = argv[++i];
         else if ((a == "--core" || a == "-c") && i + 1 < argc) cfg.core = std::atoi(argv[++i]);
         else if ((a == "--seconds" || a == "-s") && i + 1 < argc) cfg.seconds = std::atof(argv[++i]);
+        else if ((a == "--threads" || a == "-t") && i + 1 < argc) cfg.threads = std::atoi(argv[++i]);
         else if (a == "--all") cfg.core = -1;
         else if (a == "--smt") cfg.smt = true;
         else if (a == "--selftest") { cfg.mode = "selftest"; cfg.seconds = 2.0; cfg.core = 0; }
         else if (a == "--version") {
-            std::printf("{\"engine\":\"x3d_stress\",\"version\":\"1.4.0\"}\n");
+            std::printf("{\"engine\":\"x3d_stress\",\"version\":\"1.5.0\"}\n");
             return 0;
         }
     }
@@ -555,24 +593,43 @@ int main(int argc, char** argv) {
     if (cfg.seconds > 14400.0) cfg.seconds = 14400.0;
 
     CpuFeatures feat = detect_features();
+    const int phys = (feat.logical_cpus >= 16) ? 8 : std::min(8, std::max(1, feat.logical_cpus));
+    const int stride = (feat.logical_cpus >= phys * 2) ? 2 : 1;
 
-    // Build target logical thread list
+    // Build target logical thread list + hop target list (all physical cores for core_hop mode)
+    std::vector<int> hop_targets;
+    for (int c = 0; c < phys; ++c) {
+        int l0 = c * stride;
+        if (l0 < feat.logical_cpus) hop_targets.push_back(l0);
+    }
+
     std::vector<int> targets;
-    if (cfg.core < 0) {
-        // All physical cores (stride 2 if SMT present, else all logical)
-        int phys = (feat.logical_cpus >= 16) ? 8 : std::max(1, feat.logical_cpus / 2);
-        if (feat.logical_cpus <= 8) phys = feat.logical_cpus;
+    if (cfg.mode == "core_hop") {
+        // Single migrating thread hopping across all physical cores in hop_targets
+        targets.push_back(hop_targets.empty() ? 0 : hop_targets[0]);
+    } else if (cfg.threads > 0) {
+        // Explicit N-thread burst (e.g. 6-thread gaming EDC burst spread across distinct physical cores first)
+        int want = std::min(cfg.threads, feat.logical_cpus);
+        for (int c = 0; c < phys && static_cast<int>(targets.size()) < want; ++c) {
+            targets.push_back(c * stride);
+        }
+        if (stride == 2) {
+            for (int c = 0; c < phys && static_cast<int>(targets.size()) < want; ++c) {
+                targets.push_back(c * stride + 1);
+            }
+        }
+    } else if (cfg.core < 0) {
         for (int c = 0; c < phys; ++c) {
-            int l0 = (feat.logical_cpus >= phys * 2) ? (c * 2) : c;
+            int l0 = c * stride;
             if (l0 < feat.logical_cpus) targets.push_back(l0);
-            if (cfg.smt && feat.logical_cpus >= phys * 2 && l0 + 1 < feat.logical_cpus) {
+            if (cfg.smt && stride == 2 && l0 + 1 < feat.logical_cpus) {
                 targets.push_back(l0 + 1);
             }
         }
     } else {
-        int l0 = (feat.logical_cpus >= 16) ? (cfg.core * 2) : (cfg.core % std::max(1, feat.logical_cpus));
+        int l0 = (cfg.core * stride) % std::max(1, feat.logical_cpus);
         targets.push_back(l0);
-        if (cfg.smt && l0 + 1 < feat.logical_cpus) {
+        if (cfg.smt && stride == 2 && l0 + 1 < feat.logical_cpus) {
             targets.push_back(l0 + 1);
         }
     }
@@ -588,7 +645,7 @@ int main(int argc, char** argv) {
     auto t0 = Clock::now();
     for (size_t i = 0; i < targets.size(); ++i) {
         threads.emplace_back(run_worker, std::cref(cfg), std::cref(feat), targets[i],
-                             std::ref(stop_flag), std::ref(results[i]));
+                             std::cref(hop_targets), std::ref(stop_flag), std::ref(results[i]));
     }
     for (auto& th : threads) th.join();
     double total_s = std::chrono::duration<double>(Clock::now() - t0).count();
